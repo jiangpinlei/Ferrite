@@ -7,7 +7,9 @@
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.80%2B-orange.svg" alt="Rust 1.80+" /></a>
     <img src="https://img.shields.io/badge/platform-Windows-blue.svg" alt="Platform: Windows (primary)" />
   </p>
-  <p><a href="README.md"><strong>English</strong></a> | <strong>简体中文</strong></p>
+    <a href="https://github.com/jiangpinlei/Ferrite"><img src="https://img.shields.io/badge/GitHub-jiangpinlei%2FFerrite-181717?logo=github" alt="GitHub" /></a>
+  </p>
+  <p><a href="README.md"><strong>English</strong></a> | <strong>简体中文</strong> · <a href="https://github.com/jiangpinlei/Ferrite/issues">反馈问题</a> · <a href="https://github.com/jiangpinlei/Ferrite/releases">下载发布版</a></p>
 </div>
 
 Ferrite 是用 Rust 实现的现代文本编辑器，面向 Notepad++ 的典型工作流：快速打开大文件、多标签编辑、语法高亮、查找替换、代码折叠、格式化与压缩、可扩展插件，以及一套随编辑器一起提供的无界面命令行工具。

@@ -7,7 +7,9 @@
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.80%2B-orange.svg" alt="Rust 1.80+" /></a>
     <img src="https://img.shields.io/badge/platform-Windows-blue.svg" alt="Platform: Windows (primary)" />
   </p>
-  <p><strong>English</strong> | <a href="README.zh-CN.md"><strong>简体中文</strong></a></p>
+    <a href="https://github.com/jiangpinlei/Ferrite"><img src="https://img.shields.io/badge/GitHub-jiangpinlei%2FFerrite-181717?logo=github" alt="GitHub" /></a>
+  </p>
+  <p><strong>English</strong> | <a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://github.com/jiangpinlei/Ferrite/issues">Issues</a> · <a href="https://github.com/jiangpinlei/Ferrite/releases">Releases</a></p>
 </div>
 
 Ferrite is a modern text editor built in Rust around the everyday workflows of Notepad++: fast opening of huge files, tabbed editing, syntax highlighting, powerful find & replace (including search/replace in files), code folding, formatting & minification, extensible plugins, and a companion headless CLI tool.

@@ -15,7 +15,7 @@ Only the latest release (and the `main` branch) receives security fixes.
 **Please do not open public issues for security vulnerabilities.**
 **请不要通过公开 Issue 报告安全漏洞。**
 
-- **Preferred**: Use GitHub's **Security** tab → **Advisories** → **Report a vulnerability** on this repository (private vulnerability reporting).
+- **Preferred**: Use GitHub's private vulnerability reporting: [Report a vulnerability](https://github.com/jiangpinlei/Ferrite/security/advisories/new) (or **Security** tab → **Advisories** → **Report a vulnerability**).
 - **Alternative**: Contact the repository owner privately via their GitHub profile contact options. Avoid including exploit details in public messages before a fix is available.
 
 When reporting, please include:
