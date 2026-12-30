@@ -64,6 +64,63 @@ impl Workspace {
         self.cache.get(dir).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Expands `dir` without collapsing it when it is already open.
+    pub(crate) fn expand(&mut self, dir: &Path) {
+        self.expanded.insert(dir.to_path_buf());
+        if !self.cache.contains_key(dir) {
+            self.load_dir(dir);
+        }
+    }
+
+    /// Re-reads one directory without disturbing the expanded state of others.
+    pub(crate) fn reload_dir(&mut self, dir: &Path) {
+        self.cache.remove(dir);
+        self.error = None;
+        if dir.is_dir() {
+            self.load_dir(dir);
+        }
+    }
+
+    /// Rekeys cached listings and expanded folders after `old` was renamed or
+    /// moved to `new`, then refreshes the affected parent directories.
+    pub(crate) fn apply_rename(&mut self, old: &Path, new: &Path) {
+        self.expanded = self
+            .expanded
+            .drain()
+            .map(|path| replace_prefix(&path, old, new))
+            .collect();
+        let cached = std::mem::take(&mut self.cache);
+        for (dir, mut entries) in cached {
+            let new_dir = replace_prefix(&dir, old, new);
+            for entry in &mut entries {
+                entry.path = replace_prefix(&entry.path, old, new);
+            }
+            self.cache.insert(new_dir, entries);
+        }
+        self.error = None;
+        if let Some(parent) = old.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.reload_dir(parent);
+        }
+        if let Some(parent) = new.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if Some(parent) != old.parent() {
+                self.reload_dir(parent);
+            }
+        }
+    }
+
+    /// Drops cached listings and expanded folders below `path` after it was
+    /// deleted, then refreshes its parent directory.
+    pub(crate) fn apply_delete(&mut self, path: &Path) {
+        self.expanded
+            .retain(|candidate| !candidate.starts_with(path));
+        self.cache
+            .retain(|candidate, _| !candidate.starts_with(path));
+        self.error = None;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.reload_dir(parent);
+        }
+    }
+
     /// Returns whether `dir` is currently expanded.
     pub(crate) fn is_expanded(&self, dir: &Path) -> bool {
         self.expanded.contains(dir)
@@ -90,6 +147,36 @@ impl Workspace {
         }
     }
 
+    /// Expands the root and every descendant folder that can be read.
+    pub(crate) fn expand_all(&mut self) {
+        let Some(root) = self.folder.clone() else {
+            return;
+        };
+        self.expanded.insert(root.clone());
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in self.entries(&dir).to_vec() {
+                if entry.is_dir {
+                    self.expanded.insert(entry.path.clone());
+                    stack.push(entry.path);
+                }
+            }
+        }
+    }
+
+    /// Collapses every folder below the root.
+    pub(crate) fn collapse_all(&mut self) {
+        self.expanded.clear();
+        if let Some(root) = &self.folder {
+            self.expanded.insert(root.clone());
+        }
+    }
+
+    /// Returns whether a cached directory listing is empty.
+    pub(crate) fn is_empty_dir(&mut self, dir: &Path) -> bool {
+        self.entries(dir).is_empty()
+    }
+
     fn load_dir(&mut self, dir: &Path) {
         match read_entries(dir) {
             Ok(entries) => {
@@ -100,6 +187,15 @@ impl Workspace {
                 self.error = Some(format!("无法读取 {}：{err}", dir.display()));
             }
         }
+    }
+}
+
+/// Replaces a path prefix component-wise when `path` is `old` or below it.
+fn replace_prefix(path: &Path, old: &Path, new: &Path) -> PathBuf {
+    match path.strip_prefix(old) {
+        Ok(rest) if rest.as_os_str().is_empty() => new.to_path_buf(),
+        Ok(rest) => new.join(rest),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -205,6 +301,36 @@ mod tests {
         workspace.set_folder(Some(dir.join("missing")));
         let _ = workspace.entries(&dir.join("missing"));
         assert!(workspace.error().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_delete_rekey_cached_tree_paths() {
+        let dir = temp_dir("rekey");
+        let folder = dir.join("draft");
+        fs::create_dir_all(folder.join("inner")).expect("nested dir");
+        fs::write(folder.join("inner").join("a.txt"), "a").expect("file");
+        let mut workspace = Workspace::new();
+        workspace.set_folder(Some(dir.clone()));
+        workspace.expand(&folder);
+        workspace.expand(&folder.join("inner"));
+        assert_eq!(workspace.entries(&folder.join("inner")).len(), 1);
+
+        let renamed = dir.join("final");
+        fs::rename(&folder, &renamed).expect("rename dir");
+        workspace.apply_rename(&folder, &renamed);
+        assert!(workspace.is_expanded(&renamed));
+        assert!(workspace.is_expanded(&renamed.join("inner")));
+        let inner = workspace.entries(&renamed.join("inner")).to_vec();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].path, renamed.join("inner").join("a.txt"));
+        let root = workspace.entries(&dir).to_vec();
+        assert!(root.iter().any(|entry| entry.path == renamed));
+
+        fs::remove_dir_all(&renamed).expect("delete dir");
+        workspace.apply_delete(&renamed);
+        assert!(!workspace.is_expanded(&renamed.join("inner")));
+        assert!(workspace.entries(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

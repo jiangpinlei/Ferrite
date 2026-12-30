@@ -1,18 +1,28 @@
 //! Application state, command dispatch and the eframe `App` implementation.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportCommand};
-use ferrite_config::{config_path, user_plugins_dir, AppConfig, DEFAULT_FONT_SIZE};
+use ferrite_config::{
+    backup_dir, config_path, session_path, user_plugins_dir, AppConfig, RemoteLocation,
+    SessionSnapshot, SessionTab, DEFAULT_FONT_SIZE, MAX_SESSION_FILES,
+};
 use ferrite_core::{Editor, Encoding, LineEnding, SearchOptions};
 use ferrite_plugin::{discover_asset_packs, AssetPack, PluginContext, PluginHost};
 use ferrite_syntax::{FoldStyle, LanguageRegistry};
 use ferrite_text_tools::TextToolsPlugin;
 
 use crate::commands;
+use crate::explorer_search::ExplorerSearchState;
 use crate::find_files::FileHit;
 use crate::fonts;
+use crate::remote::{
+    self, RemoteCreateOutcome, RemoteFetchOutcome, RemoteListOutcome, RemoteState,
+};
+use crate::runner::RunConsole;
 use crate::tabs::Tab;
 use crate::theme::{Palette, ThemeMode};
 use crate::workspace::Workspace;
@@ -231,6 +241,69 @@ fn push_history(history: &mut Vec<String>, value: &str) {
     history.truncate(MAX_HISTORY);
 }
 
+/// Opens the containing folder of `path` in the system file manager and, where
+/// supported, selects the file itself.
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    let path = strip_verbatim_prefix(path);
+    let spawn = |mut command: std::process::Command| -> Result<(), String> {
+        command.spawn().map(|_| ()).map_err(|err| format!("{err}"))
+    };
+    #[cfg(target_os = "windows")]
+    {
+        // `/select,` requires an existing target; for a missing file Explorer
+        // falls back to an unrelated default folder instead of its parent.
+        if path.exists() {
+            let mut command = std::process::Command::new("explorer");
+            command.arg(explorer_select_arg(&path));
+            if spawn(command).is_ok() {
+                return Ok(());
+            }
+        }
+        let mut fallback = std::process::Command::new("explorer");
+        fallback.arg(path.parent().unwrap_or(&path));
+        spawn(fallback)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").arg(&path);
+        spawn(command)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(&path));
+        spawn(command)
+    }
+}
+
+/// Strips the `\\?\` verbatim prefix that `std::fs::canonicalize` produces on
+/// Windows; Explorer does not accept it in `/select,` arguments.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    match raw.strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
+/// Builds the single `/select,<path>` argument Explorer expects for revealing
+/// and selecting a file (including paths with spaces).
+///
+/// Do **not** add literal quotes around the path here: `std::process::Command`
+/// already quotes the whole argument when it contains spaces, and Windows CRT
+/// parsing turns that into `/select,<path>` (no quote characters). Embedding
+/// quotes manually makes them survive as literal characters in Explorer's
+/// argv, so `/select,` fails to resolve the path and opens the wrong folder.
+#[cfg(target_os = "windows")]
+fn explorer_select_arg(path: &Path) -> std::ffi::OsString {
+    let path = strip_verbatim_prefix(path.to_path_buf());
+    std::ffi::OsString::from(format!("/select,{}", path.display()))
+}
+
 /// State of the "find in files" tab.
 #[derive(Debug, Default)]
 pub(crate) struct FindFilesState {
@@ -314,6 +387,115 @@ pub(crate) struct PendingClose {
     pub(crate) exit_after: bool,
 }
 
+/// Target of a file-management dialog or delete confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EntryTarget {
+    /// A filesystem path inside the local explorer.
+    Local(PathBuf),
+    /// A remote path under a saved SSH connection.
+    Remote { connection_id: u64, path: String },
+}
+
+/// Operation requested by the entry dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryDialogKind {
+    /// Create a file in the target directory.
+    NewFile,
+    /// Create a sub-folder in the target directory.
+    NewFolder,
+    /// Rename the target path using a new name.
+    Rename,
+    /// Move the target path into the directory typed by the user.
+    MoveTo,
+    /// Copy the target path into the directory typed by the user.
+    CopyTo,
+}
+
+/// State of the compact entry dialog used for new file/folder, rename, and
+/// remote move/copy destination prompts.
+#[derive(Debug, Clone)]
+pub(crate) struct EntryDialog {
+    /// Which operation the dialog performs.
+    pub(crate) kind: EntryDialogKind,
+    /// Directory to create in, or path being renamed/moved/copied.
+    pub(crate) target: EntryTarget,
+    /// Name or destination directory typed by the user.
+    pub(crate) input: String,
+    /// Validation or operation error shown under the input.
+    pub(crate) error: Option<String>,
+    /// Focus the text field on the next frame.
+    pub(crate) focus: bool,
+}
+
+/// Source of an in-app explorer clipboard entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipboardSource {
+    /// A local file or folder path.
+    Local(PathBuf),
+    /// A remote path under a saved SSH connection.
+    Remote {
+        connection_id: u64,
+        path: String,
+        is_dir: bool,
+    },
+}
+
+/// In-app copy/cut clipboard for the file explorers.
+#[derive(Debug, Clone)]
+pub(crate) struct ExplorerClipboard {
+    /// Entry being copied or cut.
+    pub(crate) source: ClipboardSource,
+    /// Whether a paste should move (cut) instead of copy.
+    pub(crate) cut: bool,
+}
+
+/// Selected remote entry used for highlighting and keyboard shortcuts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteSelection {
+    /// Saved connection that owns the entry.
+    pub(crate) connection_id: u64,
+    /// Remote path of the selected entry.
+    pub(crate) path: String,
+    /// Whether the selected entry is a directory.
+    pub(crate) is_dir: bool,
+}
+
+/// Details shown before deleting one local or remote entry.
+#[derive(Debug, Clone)]
+pub(crate) struct DeleteEntryConfirm {
+    /// Entry to delete.
+    pub(crate) target: EntryTarget,
+    /// Whether the entry is a directory (deleted recursively).
+    pub(crate) is_dir: bool,
+    /// Number of open tabs that will be closed by the deletion.
+    pub(crate) open_tabs: usize,
+    /// Number of those tabs with unsaved edits.
+    pub(crate) dirty_tabs: usize,
+}
+
+/// Modal confirmation requested by explorer actions.
+#[derive(Debug, Clone)]
+pub(crate) enum ConfirmDialog {
+    /// Permanently delete a local or remote file/folder.
+    DeleteEntry(DeleteEntryConfirm),
+    /// Remove a saved SSH connection.
+    DeleteConnection { id: u64, name: String },
+}
+
+/// A backup file written for a dirty tab.
+#[derive(Debug, Clone)]
+struct BackedUp {
+    /// File name inside the backup directory.
+    name: String,
+    /// Editor revision whose contents were written.
+    revision: u64,
+}
+
+/// Delay after the last keystroke before an automatic backup snapshot runs.
+const AUTOSAVE_IDLE: Duration = Duration::from_millis(700);
+/// Maximum interval between snapshots while the user keeps typing.
+const AUTOSAVE_PERIODIC: Duration = Duration::from_secs(4);
+
 /// The Ferrite desktop application.
 pub struct FerriteApp {
     pub(crate) ctx: egui::Context,
@@ -326,6 +508,18 @@ pub struct FerriteApp {
     pub(crate) plugin_packs: Vec<AssetPack>,
     pub(crate) config: AppConfig,
     pub(crate) config_path: PathBuf,
+    /// Snapshot file listing the open tabs (`<config_dir>/session.json`).
+    pub(crate) session_path: PathBuf,
+    /// Directory holding backups of unsaved buffers (`<config_dir>/backup`).
+    pub(crate) backup_dir: PathBuf,
+    /// Backup files currently on disk, keyed by tab id.
+    backed_up: HashMap<u64, BackedUp>,
+    /// Time of the last successful session snapshot.
+    last_backup: Instant,
+    /// When the latest unsaved change was noticed, while a snapshot is pending.
+    pending_backup_since: Option<Instant>,
+    /// Tab revisions at the last backup check, used to detect edits.
+    backup_signature: Vec<(u64, u64, bool)>,
     pub(crate) palette: Palette,
     pub(crate) search: SearchState,
     pub(crate) palette_state: PaletteState,
@@ -337,15 +531,41 @@ pub struct FerriteApp {
     pub(crate) prefs_tab: PrefTab,
     pub(crate) fullscreen: bool,
     pub(crate) workspace: Workspace,
+    pub(crate) explorer_search: ExplorerSearchState,
+    /// Whether the explorer uses a flat list instead of a tree.
+    pub(crate) explorer_list_view: bool,
+    /// Selected explorer path, persisted across redraws.
+    pub(crate) explorer_selected: Option<PathBuf>,
+    /// Whether the explorer search controls are expanded.
+    pub(crate) explorer_search_visible: bool,
+    /// Selected content result, distinguishing multiple matches in one file.
+    pub(crate) explorer_selected_match: Option<(PathBuf, usize)>,
     pub(crate) find_files: FindFilesState,
+    /// SSH remote connection dialog and background download state.
+    pub(crate) remote: RemoteState,
     pub(crate) match_cache: MatchCache,
     pub(crate) drag_anchor: Option<usize>,
     /// Fixed corner of an in-progress column-selection drag.
     pub(crate) drag_column: Option<crate::column::ColumnPoint>,
+    /// Distance from the pointer to the top of the vertical scrollbar thumb
+    /// while the thumb is being dragged.
+    pub(crate) scrollbar_drag: Option<f32>,
     /// Whether dragging in the text area creates rectangular selections.
     pub(crate) column_mode: bool,
     pub(crate) pending_close: Option<PendingClose>,
     pub(crate) confirm_tab: Option<u64>,
+    /// Compact entry dialog (new file/folder, rename, remote move/copy).
+    pub(crate) entry_dialog: Option<EntryDialog>,
+    /// Pending delete confirmation for an entry or SSH connection.
+    pub(crate) confirm_dialog: Option<ConfirmDialog>,
+    /// In-app explorer copy/cut clipboard.
+    pub(crate) explorer_clipboard: Option<ExplorerClipboard>,
+    /// Currently selected remote entry.
+    pub(crate) remote_selected: Option<RemoteSelection>,
+    /// Last painted explorer side panel rectangle, used for keyboard shortcuts.
+    pub(crate) explorer_panel_rect: Option<egui::Rect>,
+    /// In-app working console for running the active script.
+    pub(crate) run_console: RunConsole,
     pub(crate) allow_exit: bool,
     pub(crate) status_message: String,
     pub(crate) focus_editor: bool,
@@ -414,6 +634,9 @@ impl FerriteApp {
             plugin_packs = packs;
         }
 
+        let mut remote = RemoteState::default();
+        remote.load_secrets(&config.ssh_connections);
+
         let mut app = Self {
             ctx,
             tabs: Vec::new(),
@@ -425,6 +648,12 @@ impl FerriteApp {
             plugin_packs,
             config,
             config_path,
+            session_path: session_path(),
+            backup_dir: backup_dir(),
+            backed_up: HashMap::new(),
+            last_backup: Instant::now(),
+            pending_backup_since: None,
+            backup_signature: Vec::new(),
             palette,
             search: SearchState::default(),
             palette_state: PaletteState::default(),
@@ -436,13 +665,26 @@ impl FerriteApp {
             prefs_tab: PrefTab::General,
             fullscreen: false,
             workspace,
+            explorer_search: ExplorerSearchState::default(),
+            explorer_list_view: false,
+            explorer_selected: None,
+            explorer_search_visible: false,
+            explorer_selected_match: None,
             find_files: FindFilesState::default(),
             match_cache: MatchCache::default(),
+            remote,
             drag_anchor: None,
             drag_column: None,
+            scrollbar_drag: None,
             column_mode: false,
             pending_close: None,
             confirm_tab: None,
+            entry_dialog: None,
+            confirm_dialog: None,
+            explorer_clipboard: None,
+            remote_selected: None,
+            explorer_panel_rect: None,
+            run_console: RunConsole::default(),
             allow_exit: false,
             status_message: String::new(),
             focus_editor: true,
@@ -454,11 +696,24 @@ impl FerriteApp {
             app.open_file(path);
         }
         if app.tabs.is_empty() && initial_files.is_empty() && app.config.restore_session {
-            let recent = app.config.recent_files.clone();
-            for path in recent.into_iter().take(8) {
-                if path.is_file() {
-                    app.open_file(&path);
-                }
+            // Restore the tabs left open in the previous session (tab order,
+            // active tab, untitled buffers and unsaved edits from the backup
+            // folder), like Notepad++'s session snapshot. Only when no snapshot
+            // exists yet does the older file-only session list apply; never
+            // fall back to opening the recent-files history.
+            let path = app.session_path.clone();
+            let restored = match SessionSnapshot::load(&path) {
+                Ok(Some(snapshot)) if !snapshot.tabs.is_empty() => app.restore_snapshot(&snapshot),
+                _ => false,
+            };
+            if !restored {
+                app.restore_legacy_session();
+            }
+            if !app.tabs.is_empty() {
+                app.refresh_window_title();
+                // Prune tabs and backups that disappeared since the snapshot
+                // was written.
+                app.persist_session();
             }
         }
         if app.tabs.is_empty() {
@@ -522,25 +777,11 @@ impl FerriteApp {
             self.note_tab_switch();
             return;
         }
-        match Editor::open(path) {
-            Ok(mut editor) => {
-                let language_id = self.detect_language(path);
-                apply_language_profile(
-                    &self.registry,
-                    self.config.tab_width,
-                    &mut editor,
-                    &language_id,
-                );
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let id = self.next_tab_id();
-                self.tabs.push(Tab::new(id, editor, name, language_id));
+        match self.open_file_quiet(path) {
+            Ok(()) => {
                 self.active = self.tabs.len().saturating_sub(1);
-                self.note_tab_switch();
                 self.config.remember_recent(path);
-                self.save_config();
+                self.note_tab_switch();
                 let language_name = self
                     .active_tab()
                     .and_then(|tab| self.registry.find(&tab.language_id))
@@ -553,6 +794,319 @@ impl FerriteApp {
                 self.status_message =
                     format!("打开 {} 失败：{}（{}）", path.display(), err, err.code());
             }
+        }
+    }
+
+    /// Opens a file and selects a previously discovered search result.
+    pub(crate) fn open_file_at(&mut self, path: &Path, range: Option<Range<usize>>) {
+        self.open_file(path);
+        if let Some(range) = range {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                match tab.editor.select_range(range) {
+                    Ok(()) => {
+                        tab.reveal_caret = true;
+                        let (line, column) = tab.editor.caret_line_col();
+                        self.status_message =
+                            format!("已定位：第 {} 行，第 {} 列", line + 1, column + 1);
+                    }
+                    Err(err) => {
+                        self.status_message =
+                            format!("已打开文件，但定位失败：{}（{}）", err, err.code())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Loads `path` into a new tab without changing status messages or saving
+    /// configuration; used when restoring a session at startup.
+    fn open_file_quiet(&mut self, path: &Path) -> ferrite_core::Result<()> {
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.editor.document().path() == Some(path))
+        {
+            return Ok(());
+        }
+        let mut editor = Editor::open(path)?;
+        let language_id = self.detect_language(path);
+        apply_language_profile(
+            &self.registry,
+            self.config.tab_width,
+            &mut editor,
+            &language_id,
+        );
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.next_tab_id();
+        self.tabs.push(Tab::new(id, editor, name, language_id));
+        Ok(())
+    }
+
+    /// Restores the Notepad++-style session snapshot: every tab in its
+    /// original order, untitled buffers, active tab and unsaved edits read
+    /// back from the backup directory. Returns whether any tab was restored.
+    fn restore_snapshot(&mut self, snapshot: &SessionSnapshot) -> bool {
+        let backup_dir = self.backup_dir.clone();
+        let mut any = false;
+        for entry in snapshot.tabs.iter().take(MAX_SESSION_FILES) {
+            let backup_text = entry
+                .backup
+                .as_deref()
+                .and_then(safe_backup_name)
+                .and_then(|name| std::fs::read_to_string(backup_dir.join(name)).ok());
+
+            // File-backed tab whose file still exists on disk.
+            if let Some(path) = entry.path.as_deref().filter(|path| path.is_file()) {
+                let before = self.tabs.len();
+                if self.open_file_quiet(path).is_ok() {
+                    let index = if self.tabs.len() > before {
+                        Some(self.tabs.len() - 1)
+                    } else {
+                        self.tabs
+                            .iter()
+                            .position(|tab| tab.editor.document().path() == Some(path))
+                    };
+                    if let Some(index) = index {
+                        any = true;
+                        let tab = &mut self.tabs[index];
+                        if let Some(target) = entry.remote.as_ref() {
+                            tab.remote = Some(target.clone());
+                            tab.display_name = remote::display_name(target);
+                        }
+                        if entry.dirty {
+                            if let Some(text) = backup_text.as_deref() {
+                                let _ = tab.editor.replace_entire_text(text);
+                                tab.editor.set_dirty(true);
+                                tab.reset_highlight();
+                            }
+                            apply_saved_line_ending(&mut tab.editor, entry.line_ending.as_deref());
+                        }
+                        restore_view_state(tab, entry);
+                    }
+                    continue;
+                }
+            }
+
+            // Untitled tab, or a file deleted since the snapshot. Without a
+            // backup there is nothing to show for a missing file.
+            if entry.path.is_some() && backup_text.is_none() {
+                continue;
+            }
+            let language_id = entry
+                .language
+                .clone()
+                .filter(|id| self.registry.find(id).is_some())
+                .unwrap_or_else(|| match entry.path.as_deref() {
+                    Some(path) => self.detect_language(path),
+                    None => "plain".to_owned(),
+                });
+            let mut editor = match backup_text.as_deref() {
+                Some(text) => Editor::from_text(text),
+                None => Editor::new(),
+            };
+            if entry.dirty {
+                editor.set_dirty(true);
+            }
+            apply_saved_line_ending(&mut editor, entry.line_ending.as_deref());
+            apply_language_profile(
+                &self.registry,
+                self.config.tab_width,
+                &mut editor,
+                &language_id,
+            );
+            let name = if !entry.title.is_empty() {
+                entry.title.clone()
+            } else if let Some(path) = entry.path.as_deref() {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            } else {
+                continue;
+            };
+            if entry.path.is_none() {
+                if let Some(number) = untitled_number(&name) {
+                    self.untitled_counter = self.untitled_counter.max(number);
+                }
+            }
+            let id = self.next_tab_id();
+            let mut tab = Tab::new(id, editor, name, language_id);
+            restore_view_state(&mut tab, entry);
+            self.tabs.push(tab);
+            any = true;
+        }
+        if any {
+            self.active = snapshot.active.min(self.tabs.len().saturating_sub(1));
+        }
+        any
+    }
+
+    /// Restores the older file-only session list from `config.json` (used
+    /// before `session.json` existed, or when the snapshot is unreadable).
+    fn restore_legacy_session(&mut self) {
+        let session = self.config.session_files.clone();
+        let index = self
+            .config
+            .session_active
+            .min(session.len().saturating_sub(1));
+        let active_path = session.get(index).cloned();
+        for path in &session {
+            if path.is_file() {
+                let _ = self.open_file_quiet(path);
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.active = active_path
+                .as_deref()
+                .and_then(|path| {
+                    self.tabs
+                        .iter()
+                        .position(|tab| tab.editor.document().path() == Some(path))
+                })
+                .unwrap_or(0);
+        }
+    }
+
+    /// Writes backups for dirty tabs and records the full session snapshot
+    /// (`session.json`), keeping the legacy `config.json` session fields in
+    /// sync for older builds.
+    pub(crate) fn persist_session(&mut self) {
+        self.sync_backups();
+
+        let mut paths = Vec::new();
+        let mut active_path: Option<PathBuf> = None;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if let Some(path) = tab.editor.document().path() {
+                paths.push(path.to_path_buf());
+                if index == self.active {
+                    active_path = Some(path.to_path_buf());
+                }
+            }
+        }
+        let active = active_path
+            .and_then(|path| paths.iter().position(|candidate| candidate == &path))
+            .unwrap_or(0);
+        self.config.set_session(&paths, active);
+        self.save_config();
+
+        let snapshot = SessionSnapshot {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let dirty = tab.editor.is_dirty();
+                    SessionTab {
+                        path: tab.editor.document().path().map(Path::to_path_buf),
+                        title: tab.display_name.clone(),
+                        backup: dirty.then(|| backup_file_name(tab)),
+                        dirty,
+                        caret: tab.editor.caret(),
+                        scroll_line: tab.scroll_line,
+                        language: Some(tab.language_id.clone()),
+                        line_ending: Some(tab.editor.document().line_ending().as_str().to_owned()),
+                        remote: tab.remote.clone(),
+                    }
+                })
+                .collect(),
+            active: self.active,
+        };
+        if let Err(err) = snapshot.save(&self.session_path) {
+            self.status_message = format!("无法保存会话：{}（{}）", err, err.code());
+        }
+        self.last_backup = Instant::now();
+        self.pending_backup_since = None;
+        self.backup_signature = self.tab_signature();
+    }
+
+    /// Returns the current tab revisions and dirty flags.
+    fn tab_signature(&self) -> Vec<(u64, u64, bool)> {
+        self.tabs
+            .iter()
+            .map(|tab| (tab.id, tab.editor.revision(), tab.editor.is_dirty()))
+            .collect()
+    }
+
+    /// Mirrors dirty buffers into the backup directory and removes backups
+    /// whose tab was saved, closed, discarded or renamed.
+    fn sync_backups(&mut self) {
+        let dir = self.backup_dir.clone();
+        let mut tasks: Vec<(u64, String, u64, String)> = Vec::new();
+        let mut used: Vec<String> = Vec::new();
+        for tab in &self.tabs {
+            if !tab.editor.is_dirty() {
+                continue;
+            }
+            let name = backup_file_name(tab);
+            let revision = tab.editor.revision();
+            let up_to_date = self
+                .backed_up
+                .get(&tab.id)
+                .is_some_and(|entry| entry.name == name && entry.revision == revision);
+            if !up_to_date {
+                if let Ok(text) = tab.editor.document().text() {
+                    tasks.push((tab.id, name.clone(), revision, text));
+                }
+            }
+            used.push(name);
+        }
+        for (id, name, revision, text) in tasks {
+            let result = write_backup_file(&dir, &name, text.as_bytes());
+            match result {
+                Ok(()) => {
+                    self.backed_up.insert(id, BackedUp { name, revision });
+                }
+                Err(err) => {
+                    self.status_message = format!("无法备份未保存内容：{err}");
+                }
+            }
+        }
+        let stale: Vec<(u64, BackedUp)> = self
+            .backed_up
+            .iter()
+            .filter(|(_, entry)| !used.contains(&entry.name))
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
+        for (id, entry) in stale {
+            let _ = std::fs::remove_file(dir.join(&entry.name));
+            self.backed_up.remove(&id);
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let leftover =
+                    name.ends_with(".tmp") || (name.ends_with(".bak") && !used.contains(&name));
+                if leftover {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Backs up unsaved edits shortly after typing stops (and periodically
+    /// while typing continues), matching Notepad++'s periodic backup.
+    fn autosave_tick(&mut self, ctx: &egui::Context) {
+        if !self.config.restore_session {
+            return;
+        }
+        let signature = self.tab_signature();
+        if signature != self.backup_signature {
+            self.backup_signature = signature;
+            if self.pending_backup_since.is_none() {
+                self.pending_backup_since = Some(Instant::now());
+            }
+        }
+        let Some(since) = self.pending_backup_since else {
+            return;
+        };
+        let now = Instant::now();
+        let idle = now.duration_since(since) >= AUTOSAVE_IDLE;
+        let periodic = now.duration_since(self.last_backup) >= AUTOSAVE_PERIODIC;
+        if idle || periodic {
+            self.persist_session();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 
@@ -591,7 +1145,7 @@ impl FerriteApp {
         }
     }
 
-    fn detect_language(&self, path: &Path) -> String {
+    pub(crate) fn detect_language(&self, path: &Path) -> String {
         self.registry
             .detect(path)
             .map(|language| language.id().to_owned())
@@ -640,9 +1194,17 @@ impl FerriteApp {
     }
 
     /// Removes the tab at `index` and fixes the active index.
-    fn remove_tab_at(&mut self, index: usize) {
+    pub(crate) fn remove_tab_at(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        // A closed remote tab drops its cache buffer; reopening fetches fresh.
+        if let Some(target) = self.tabs[index].remote.as_ref() {
+            let cache = remote::cache_path(target);
+            let _ = std::fs::remove_file(&cache);
+            if let Some(dir) = cache.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
         self.tabs.remove(index);
         if self.tabs.is_empty() {
@@ -654,12 +1216,14 @@ impl FerriteApp {
         }
         self.match_cache.key = None;
         self.refresh_window_title();
+        self.persist_session();
     }
 
     pub(crate) fn note_tab_switch(&mut self) {
         self.match_cache.key = None;
         self.focus_editor = true;
         self.refresh_window_title();
+        self.persist_session();
         if let Some(tab) = self.active_tab() {
             self.status_message = format!("当前标签页：{}", tab.title());
         }
@@ -678,6 +1242,24 @@ impl FerriteApp {
         if self.tabs.len() > 1 {
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
             self.note_tab_switch();
+        }
+    }
+
+    /// Closes every tab strictly before `index`, right-to-left.
+    pub(crate) fn close_tabs_left_of(&mut self, index: usize) {
+        let end = index.min(self.tabs.len());
+        let ids: Vec<u64> = self.tabs[..end].iter().rev().map(|tab| tab.id).collect();
+        if !ids.is_empty() {
+            self.request_close_tabs(ids, false);
+        }
+    }
+
+    /// Closes every tab strictly after `index`, right-to-left.
+    pub(crate) fn close_tabs_right_of(&mut self, index: usize) {
+        let start = index.saturating_add(1).min(self.tabs.len());
+        let ids: Vec<u64> = self.tabs[start..].iter().rev().map(|tab| tab.id).collect();
+        if !ids.is_empty() {
+            self.request_close_tabs(ids, false);
         }
     }
 
@@ -745,13 +1327,40 @@ impl FerriteApp {
             self.status_message = "当前标签页尚未保存到磁盘".to_owned();
             return;
         };
+        let remote_target = self.tabs[index].remote.clone();
+        if let Some(target) = remote_target.as_ref() {
+            let password = self.remote.secret_for(target).map(str::to_owned);
+            self.status_message = format!("正在从远程重新加载 {}…", target.label());
+            if let Err(err) = remote::fetch_remote(target, &path, password.as_deref()) {
+                self.status_message = format!(
+                    "重新加载 {} 失败：{}（{}）",
+                    target.label(),
+                    err,
+                    err.code()
+                );
+                self.show_error_dialog(
+                    "SSH 重新加载失败",
+                    &format!(
+                        "无法从 {} 重新加载：\n{}\n错误码：{}",
+                        target.label(),
+                        err,
+                        err.code()
+                    ),
+                );
+                return;
+            }
+        }
         match Editor::open(&path) {
             Ok(mut editor) => {
                 let id = self.tabs[index].id;
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+                let name = remote_target
+                    .as_ref()
+                    .map(remote::display_name)
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    });
                 let language_id = self.detect_language(&path);
                 apply_language_profile(
                     &self.registry,
@@ -759,10 +1368,16 @@ impl FerriteApp {
                     &mut editor,
                     &language_id,
                 );
-                self.tabs[index] = Tab::new(id, editor, name, language_id);
+                let mut tab = Tab::new(id, editor, name, language_id);
+                tab.remote = remote_target.clone();
+                self.tabs[index] = tab;
                 self.match_cache.key = None;
                 self.focus_editor = true;
-                self.status_message = format!("已从磁盘重新加载 {}", path.display());
+                self.status_message = match remote_target.as_ref() {
+                    Some(target) => format!("已从远程重新加载 {}", target.label()),
+                    None => format!("已从磁盘重新加载 {}", path.display()),
+                };
+                self.persist_session();
                 self.refresh_window_title();
             }
             Err(err) => {
@@ -772,6 +1387,487 @@ impl FerriteApp {
                     err,
                     err.code()
                 );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SSH remote files
+    // ------------------------------------------------------------------
+
+    /// Polls the background SSH download/listing task and applies its outcome.
+    pub(crate) fn poll_remote_tasks(&mut self) {
+        if let Some(outcome) = self.remote.poll() {
+            match outcome {
+                remote::RemoteTaskOutcome::Fetch(outcome) => self.finish_remote_open(outcome),
+                remote::RemoteTaskOutcome::List(outcome) => self.finish_remote_list(outcome),
+                remote::RemoteTaskOutcome::Create(outcome) => self.finish_remote_create(outcome),
+                remote::RemoteTaskOutcome::Op(outcome) => self.finish_remote_op(outcome),
+            }
+        }
+        if !self.remote.is_busy() && self.remote.queued_jobs() > 0 {
+            self.remote.resume_pending();
+        }
+    }
+
+    /// Applies a directory listing to the connection's tree, then lazily loads
+    /// any expanded child directories that are still missing data.
+    fn finish_remote_list(&mut self, outcome: RemoteListOutcome) {
+        let RemoteListOutcome {
+            connection_id,
+            target,
+            result,
+            ..
+        } = outcome;
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut children_to_load = Vec::new();
+        let mut error_message = None;
+        {
+            let Some(tree) = self.remote.trees.get_mut(&connection_id) else {
+                return;
+            };
+            let state = tree.listings.entry(target.path.clone()).or_default();
+            state.loading = false;
+            match result {
+                Ok(entries) => {
+                    state.entries = entries;
+                    state.loaded = true;
+                    state.error = None;
+                    let entries = state.entries.clone();
+                    for entry in &entries {
+                        if !entry.is_dir {
+                            continue;
+                        }
+                        let child = remote::join_remote_path(&target.path, &entry.name);
+                        let needs = tree.expanded_dirs.contains(&child)
+                            && !tree.listings.get(&child).is_some_and(|child_state| {
+                                child_state.loaded || child_state.loading
+                            });
+                        if needs {
+                            children_to_load.push(child);
+                        }
+                    }
+                }
+                Err(err) => {
+                    state.entries.clear();
+                    state.loaded = false;
+                    let message = format!("{}（{}）", err, err.code());
+                    state.error = Some(message.clone());
+                    error_message =
+                        Some(format!("读取远程目录 {} 失败：{message}", target.label()));
+                }
+            }
+        }
+        if let Some(message) = error_message {
+            self.status_message = message;
+        }
+        for child in children_to_load {
+            self.request_ssh_dir(connection_id, &connection, child);
+        }
+    }
+
+    /// Applies a remote file creation result, reloads its folder and opens the
+    /// new empty file in the editor.
+    fn finish_remote_create(&mut self, outcome: RemoteCreateOutcome) {
+        let RemoteCreateOutcome {
+            connection_id,
+            target,
+            dir,
+            result,
+            ..
+        } = outcome;
+        if let Err(err) = result {
+            let detail = format!("{err}（{}）", err.code());
+            let name = target
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            self.status_message = format!("新建远程文件失败：{detail}");
+            self.remote.explorer_error = None;
+            self.entry_dialog = Some(EntryDialog {
+                kind: EntryDialogKind::NewFile,
+                target: EntryTarget::Remote {
+                    connection_id,
+                    path: dir,
+                },
+                input: name.clone(),
+                error: Some(format!("无法创建文件：{detail}")),
+                focus: true,
+            });
+            self.focus_editor = false;
+            return;
+        }
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(tree) = self.remote.trees.get_mut(&connection_id) {
+            if dir == connection.start_path() {
+                tree.expanded = true;
+            }
+            tree.expanded_dirs.insert(dir.clone());
+            tree.listings.remove(&dir);
+        }
+        self.remote.explorer_error = None;
+        let name = target.path.rsplit('/').next().unwrap_or_default();
+        self.status_message = format!("已新建远程文件：{name}");
+        self.open_ssh_remote_file(target);
+        self.request_ssh_dir(connection_id, &connection, dir);
+    }
+
+    /// Requests a directory listing when the tree does not already have it.
+    fn request_ssh_dir(
+        &mut self,
+        id: u64,
+        connection: &ferrite_config::SshConnection,
+        path: String,
+    ) {
+        if !self.remote.needs_dir_load(id, &path) {
+            return;
+        }
+        let target = connection.location(path);
+        let password = self.remote.secret_for(&target).map(str::to_owned);
+        self.remote.start_list_target(id, target, password);
+    }
+
+    /// Saves the connection form, optionally expanding and connecting it in
+    /// the remote explorer immediately.
+    pub(crate) fn save_ssh_connection(&mut self, connect: bool) {
+        let mut connection = match self.remote.validate_form() {
+            Ok(connection) => connection,
+            Err(err) => {
+                self.remote.error = Some(format!("{}（{}）", err, err.code()));
+                return;
+            }
+        };
+        let editing_id = self.remote.editing_id;
+        let was_expanded = editing_id
+            .is_some_and(|id| self.remote.trees.get(&id).is_some_and(|tree| tree.expanded));
+        let mut existed = false;
+        if let Some(id) = editing_id {
+            if let Some(existing) = self
+                .config
+                .ssh_connections
+                .iter_mut()
+                .find(|existing| existing.id == id)
+            {
+                connection.id = id;
+                *existing = connection.clone();
+                existed = true;
+            }
+        }
+        if !existed {
+            let next_id = self
+                .config
+                .ssh_connections
+                .iter()
+                .map(|existing| existing.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            connection.id = next_id;
+            self.config.ssh_connections.push(connection.clone());
+        }
+        let transient_password = self.remote.password.clone();
+        self.config.sanitize();
+        let Some(stored) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|stored| stored.id == connection.id)
+            .cloned()
+        else {
+            self.remote.error = Some("无法保存该 SSH 连接".to_owned());
+            return;
+        };
+        self.remote.load_connection(&stored);
+        self.remote.set_secret(
+            &stored.host_spec(),
+            if transient_password.is_empty() {
+                None
+            } else {
+                Some(&transient_password)
+            },
+        );
+        self.remote.error = None;
+        self.remote.dialog_open = false;
+        self.remote.explorer_error = None;
+        self.config.show_remote_explorer = true;
+        self.save_config();
+        self.remote.remove_tree(stored.id);
+        if connect || was_expanded {
+            let root = stored.start_path();
+            self.remote.expand_connection(stored.id, &root);
+            self.request_ssh_dir(stored.id, &stored, root);
+            self.status_message = if connect {
+                format!(
+                    "已连接 {}，可在左侧 SSH 远程资源管理器中浏览文件",
+                    stored.display_name()
+                )
+            } else {
+                format!("已更新 SSH 连接 {}", stored.display_name())
+            };
+        } else {
+            self.status_message = format!("已保存 SSH 连接 {}", stored.display_name());
+        }
+    }
+
+    /// Deletes a saved SSH connection and drops its explorer tree.
+    pub(crate) fn delete_ssh_connection(&mut self, id: u64) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.config
+            .ssh_connections
+            .retain(|connection| connection.id != id);
+        self.remote.remove_tree(id);
+        // The in-memory secret is kept so already-open remote tabs on this
+        // host can still save during this run.
+        if self.remote.editing_id == Some(id) {
+            self.remote.reset_form();
+        }
+        if self.remote.selected_id == Some(id) {
+            self.remote.selected_id = None;
+        }
+        self.remote.error = None;
+        self.save_config();
+        self.status_message = format!("已删除 SSH 连接 {}", connection.display_name());
+    }
+
+    /// Toggles a saved connection root in the remote explorer and lazily loads
+    /// its initial directory when expanded.
+    pub(crate) fn ssh_toggle_connection(&mut self, id: u64) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let root = connection.start_path();
+        if self.remote.toggle_connection(id, &root) {
+            self.request_ssh_dir(id, &connection, root);
+        }
+    }
+
+    /// Toggles a remote directory in the explorer and lazily loads its entries.
+    pub(crate) fn ssh_toggle_dir(&mut self, id: u64, path: String) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.remote.toggle_dir(id, &path) {
+            self.request_ssh_dir(id, &connection, path);
+        }
+    }
+
+    /// Retries loading a directory that previously failed.
+    pub(crate) fn ssh_retry_dir(&mut self, id: u64, path: String) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.request_ssh_dir(id, &connection, path);
+    }
+
+    /// Re-lists every expanded directory of one connection.
+    pub(crate) fn refresh_ssh_connection(&mut self, id: u64) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(tree) = self.remote.trees.get_mut(&id) else {
+            return;
+        };
+        tree.listings.clear();
+        if !tree.expanded {
+            return;
+        }
+        let mut dirs: Vec<String> = tree.expanded_dirs.iter().cloned().collect();
+        dirs.sort_by_key(|path| path.matches('/').count());
+        for dir in dirs {
+            self.request_ssh_dir(id, &connection, dir);
+        }
+        self.status_message = format!("已刷新 SSH 连接 {}", connection.display_name());
+    }
+
+    /// Re-lists every expanded saved connection.
+    pub(crate) fn refresh_ssh_explorer(&mut self) {
+        let ids: Vec<u64> = self
+            .config
+            .ssh_connections
+            .iter()
+            .filter(|connection| {
+                self.remote
+                    .trees
+                    .get(&connection.id)
+                    .is_some_and(|tree| tree.expanded)
+            })
+            .map(|connection| connection.id)
+            .collect();
+        for id in ids {
+            self.refresh_ssh_connection(id);
+        }
+    }
+
+    /// Opens the persistent SSH remote explorer in the left sidebar.
+    pub(crate) fn open_remote_explorer(&mut self) {
+        self.config.show_remote_explorer = true;
+        self.save_config();
+    }
+
+    /// Switches the sidebar back to the local workspace explorer.
+    pub(crate) fn switch_explorer_to_local(&mut self) {
+        self.config.show_remote_explorer = false;
+        self.config.show_workspace = true;
+        self.save_config();
+    }
+
+    /// Hides the sidebar (local or remote) and persists the choice.
+    pub(crate) fn close_explorer_sidebar(&mut self) {
+        self.config.show_remote_explorer = false;
+        self.config.show_workspace = false;
+        self.save_config();
+    }
+
+    /// Opens the connection dialog with a blank form for a new connection.
+    pub(crate) fn open_new_ssh_connection(&mut self) {
+        self.remote.reset_form();
+        self.remote.dialog_open = true;
+        self.focus_editor = false;
+    }
+
+    /// Opens the connection dialog with a saved connection loaded for editing.
+    pub(crate) fn edit_ssh_connection(&mut self, id: u64) {
+        let Some(connection) = self
+            .config
+            .ssh_connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.remote.load_connection(&connection);
+        self.remote.error = None;
+        self.remote.dialog_open = true;
+        self.focus_editor = false;
+    }
+
+    /// Downloads a file chosen in the remote explorer and opens it in a tab.
+    /// An already-open remote file is focused without downloading it again.
+    pub(crate) fn open_ssh_remote_file(&mut self, target: RemoteLocation) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.remote.as_ref() == Some(&target))
+        {
+            self.active = index;
+            self.note_tab_switch();
+            self.remote.explorer_error = None;
+            self.status_message = format!("已切换到远程标签页 {}", target.label());
+            return;
+        }
+        self.remote.explorer_error = None;
+        let password = self.remote.secret_for(&target).map(str::to_owned);
+        self.remote.start_fetch_target(target, password);
+    }
+
+    /// Opens a downloaded remote file in a tab marked with its SSH origin.
+    fn finish_remote_open(&mut self, outcome: RemoteFetchOutcome) {
+        let RemoteFetchOutcome {
+            target,
+            cache,
+            result,
+            ..
+        } = outcome;
+        if let Err(err) = result {
+            let message = format!(
+                "打开远程 {} 失败：{}（{}）",
+                target.label(),
+                err,
+                err.code()
+            );
+            self.status_message = message.clone();
+            self.remote.explorer_error = Some(message);
+            return;
+        }
+        self.remote.explorer_error = None;
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.remote.as_ref() == Some(&target))
+        {
+            self.active = index;
+            self.note_tab_switch();
+            self.status_message = format!("已切换到远程标签页 {}", target.label());
+            return;
+        }
+        let before = self.tabs.len();
+        match self.open_file_quiet(&cache) {
+            Ok(()) => {
+                let index = if self.tabs.len() > before {
+                    self.tabs.len() - 1
+                } else {
+                    self.tabs
+                        .iter()
+                        .position(|tab| tab.editor.document().path() == Some(cache.as_path()))
+                        .unwrap_or(self.active)
+                };
+                let tab = &mut self.tabs[index];
+                tab.remote = Some(target.clone());
+                tab.display_name = remote::display_name(&target);
+                self.active = index;
+                self.note_tab_switch();
+                self.status_message = format!("已打开远程文件 {}", target.label());
+            }
+            Err(err) => {
+                let message = format!(
+                    "无法打开远程缓存 {}：{}（{}）",
+                    cache.display(),
+                    err,
+                    err.code()
+                );
+                self.status_message = message.clone();
+                self.remote.explorer_error = Some(message);
             }
         }
     }
@@ -790,8 +1886,13 @@ impl FerriteApp {
     /// Shows `folder` in the workspace sidebar and persists the choice.
     pub(crate) fn set_workspace_folder(&mut self, folder: PathBuf) {
         self.workspace.set_folder(Some(folder.clone()));
+        self.explorer_search.reset();
+        self.explorer_selected = None;
+        self.explorer_selected_match = None;
         self.config.workspace_folder = Some(folder.clone());
+        self.config.remember_recent_folder(&folder);
         self.config.show_workspace = true;
+        self.config.show_remote_explorer = false;
         self.save_config();
         self.status_message = format!("已打开文件夹 {}", folder.display());
     }
@@ -799,6 +1900,9 @@ impl FerriteApp {
     /// Removes the folder from the workspace sidebar.
     pub(crate) fn close_workspace_folder(&mut self) {
         self.workspace.set_folder(None);
+        self.explorer_search.reset();
+        self.explorer_selected = None;
+        self.explorer_selected_match = None;
         self.config.workspace_folder = None;
         self.save_config();
         self.status_message = "已关闭文件夹".to_owned();
@@ -831,6 +1935,16 @@ impl FerriteApp {
         let Some(index) = self.tab_index(id) else {
             return false;
         };
+        let remote_target = self.tabs[index].remote.clone();
+        if let Some(target) = remote_target.as_ref() {
+            if force_dialog {
+                self.status_message = format!(
+                    "{} 是 SSH 远程文件，会保存回远端原路径；如需本地副本请复制内容",
+                    target.label()
+                );
+                return false;
+            }
+        }
         let existing_path = self.tabs[index]
             .editor
             .document()
@@ -865,6 +1979,34 @@ impl FerriteApp {
         };
         match result {
             Ok(()) => {
+                if let Some(remote) = remote_target.as_ref() {
+                    let password = self.remote.secret_for(remote).map(str::to_owned);
+                    if let Err(err) = remote::upload_remote(remote, &target, password.as_deref()) {
+                        // The local cache was written but the server was not:
+                        // keep the tab dirty so the edit is not lost.
+                        self.tabs[index].editor.set_dirty(true);
+                        self.status_message = format!(
+                            "保存到远程 {} 失败：{}（{}）",
+                            remote.label(),
+                            err,
+                            err.code()
+                        );
+                        self.show_error_dialog(
+                            "SSH 保存失败",
+                            &format!(
+                                "无法写入 {}：\n{}\n错误码：{}",
+                                remote.label(),
+                                err,
+                                err.code()
+                            ),
+                        );
+                        return false;
+                    }
+                    self.persist_session();
+                    self.status_message = format!("已保存到远程 {}", remote.label());
+                    self.refresh_window_title();
+                    return true;
+                }
                 if let Some(name) = target.file_name() {
                     self.tabs[index].display_name = name.to_string_lossy().into_owned();
                 }
@@ -885,6 +2027,9 @@ impl FerriteApp {
                 }
                 self.config.remember_recent(&target);
                 self.save_config();
+                // Saving clears the dirty flag: drop the backup and refresh the
+                // session snapshot.
+                self.persist_session();
                 self.status_message = format!("已保存 {}", target.display());
                 self.refresh_window_title();
                 true
@@ -1242,7 +2387,12 @@ impl FerriteApp {
 
     /// Toggles the workspace sidebar.
     pub(crate) fn toggle_workspace_sidebar(&mut self) {
-        self.config.show_workspace = !self.config.show_workspace;
+        if self.config.show_workspace || self.config.show_remote_explorer {
+            self.config.show_workspace = false;
+            self.config.show_remote_explorer = false;
+        } else {
+            self.config.show_workspace = true;
+        }
         self.save_config();
     }
 
@@ -1254,6 +2404,20 @@ impl FerriteApp {
             "已高亮当前行".to_owned()
         } else {
             "已取消当前行高亮".to_owned()
+        };
+    }
+
+    /// Toggles rich-text rendering of Markdown files.
+    pub(crate) fn toggle_markdown_rich(&mut self) {
+        self.config.markdown_rich = !self.config.markdown_rich;
+        for tab in &mut self.tabs {
+            tab.reset_highlight();
+        }
+        self.save_config();
+        self.status_message = if self.config.markdown_rich {
+            "已开启 Markdown 富文本编辑".to_owned()
+        } else {
+            "已切换为纯文本 Markdown 源码显示".to_owned()
         };
     }
 
@@ -1638,7 +2802,19 @@ impl FerriteApp {
     }
 
     /// Starts closing every tab and then the window.
+    ///
+    /// With session restore enabled the tabs, untitled buffers and unsaved
+    /// edits are kept in the backup directory and restored on the next launch
+    /// (like Notepad++'s session snapshot), so exiting needs no prompts.
     pub(crate) fn request_exit(&mut self) {
+        if self.config.restore_session && self.pending_close.is_none() && self.confirm_tab.is_none()
+        {
+            self.persist_session();
+            self.allow_exit = true;
+            remote::close_all_sessions();
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
         self.request_close_tabs(ids, true);
     }
@@ -1668,8 +2844,9 @@ impl FerriteApp {
                 self.pending_close = None;
                 self.confirm_tab = None;
                 if exit_after {
-                    self.save_config();
+                    self.persist_session();
                     self.allow_exit = true;
+                    remote::close_all_sessions();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 return;
@@ -1730,10 +2907,24 @@ impl FerriteApp {
         self.pending_close = None;
     }
 
-    /// Intercepts the window close request when tabs have unsaved changes.
+    /// Handles the window close request.
+    ///
+    /// When session restore is enabled the session snapshot plus backups are
+    /// written and the window closes without prompting, mirroring Notepad++.
+    /// Otherwise unsaved tabs are confirmed one at a time.
     fn poll_window_close(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if !close_requested || self.allow_exit || self.pending_close.is_some() {
+        if !close_requested || self.allow_exit {
+            return;
+        }
+        if self.pending_close.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
+        if self.config.restore_session {
+            self.persist_session();
+            self.allow_exit = true;
+            remote::close_all_sessions();
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1782,20 +2973,36 @@ impl FerriteApp {
                 tab.column.is_some_and(|column| !column.is_empty())
                     || !tab.editor.selection().is_empty()
             }),
-            "file.save"
-            | "file.save_as"
-            | "file.close_tab"
-            | "edit.paste"
-            | "edit.select_all"
-            | "edit.find"
-            | "edit.replace"
-            | "edit.goto_line"
-            | "edit.fold_toggle"
-            | "edit.fold_all"
-            | "edit.unfold_all"
-            | "edit.format_document"
-            | "edit.minify_document" => self.active_tab().is_some(),
-            _ => true,
+            "file.close_left" => self.active > 0,
+            "file.close_right" => self.active.saturating_add(1) < self.tabs.len(),
+            "file.close_unchanged" => self.tabs.iter().any(|tab| !tab.editor.is_dirty()),
+            "file.run" => self.active_tab().is_some_and(|tab| tab.remote.is_none()),
+            "file.open_containing_folder"
+            | "edit.copy_path"
+            | "edit.copy_filename"
+            | "edit.copy_directory" => self
+                .active_tab()
+                .and_then(|tab| tab.editor.document().path())
+                .is_some(),
+            // Commands that do not need an open document.
+            "file.new"
+            | "file.open"
+            | "file.open_folder"
+            | "file.open_ssh"
+            | "file.exit"
+            | "view.toggle_toolbar"
+            | "view.toggle_workspace"
+            | "view.toggle_theme"
+            | "view.fullscreen"
+            | "settings.preferences"
+            | "plugins.manager"
+            | "help.shortcuts"
+            | "help.about"
+            | "window.next_tab"
+            | "window.prev_tab"
+            | "edit.command_palette" => true,
+            // All remaining commands operate on the active document.
+            _ => self.active_tab().is_some(),
         }
     }
 
@@ -1861,6 +3068,8 @@ impl FerriteApp {
                 command = Some("bookmark.previous");
             } else if input.consume_key(Modifiers::NONE, Key::F3) {
                 find_direction = Some(true);
+            } else if input.consume_key(Modifiers::NONE, Key::F5) {
+                command = Some("file.run");
             } else if input.consume_key(Modifiers::NONE, Key::F2) {
                 command = Some("bookmark.next");
             } else if input.consume_key(Modifiers::NONE, Key::F11) {
@@ -1981,10 +3190,113 @@ impl PluginContext for FerriteApp {
     }
 }
 
+/// Writes a backup file atomically (sibling temp file + rename) so a crash
+/// during the write never leaves a truncated backup behind.
+fn write_backup_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    if let Err(err) = std::fs::rename(&temp, dir.join(name)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Computes the backup file name for a tab: a readable stem plus a stable
+/// hash of its file path (or title for untitled tabs) so two tabs with the
+/// same file name never collide.
+fn backup_file_name(tab: &Tab) -> String {
+    let key = match tab.editor.document().path() {
+        Some(path) => format!("path:{}", path.to_string_lossy()),
+        None => format!("untitled:{}", tab.display_name),
+    };
+    let hash = fnv1a64(key.as_bytes());
+    let stem = sanitize_file_component(&tab.display_name);
+    format!("{stem}-{hash:016x}.bak")
+}
+
+/// FNV-1a 64-bit hash, used for stable backup file names across runs.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Replaces characters Windows forbids in file names and trims the result.
+fn sanitize_file_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    if trimmed.is_empty() {
+        "untitled".to_owned()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+/// Accepts only plain file names from a snapshot so a corrupted or hostile
+/// `session.json` cannot point the backup reader outside the backup folder.
+fn safe_backup_name(name: &str) -> Option<&str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    let path = Path::new(name);
+    if path.file_name().and_then(|part| part.to_str()) == Some(name) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Extracts `N` from titles like `"Untitled 3"`.
+fn untitled_number(title: &str) -> Option<u32> {
+    title.strip_prefix("Untitled ")?.trim().parse().ok()
+}
+
+/// Parses a saved line-ending string back into a [`LineEnding`].
+fn parse_line_ending(text: &str) -> Option<LineEnding> {
+    match text {
+        "\n" => Some(LineEnding::Lf),
+        "\r\n" => Some(LineEnding::CrLf),
+        "\r" => Some(LineEnding::Cr),
+        _ => None,
+    }
+}
+
+/// Applies a saved line-ending style when it differs from the document.
+fn apply_saved_line_ending(editor: &mut Editor, saved: Option<&str>) {
+    if let Some(line_ending) = saved.and_then(parse_line_ending) {
+        if editor.document().line_ending() != line_ending {
+            editor.set_line_ending(line_ending);
+        }
+    }
+}
+
+/// Restores caret offset and scroll position recorded for a tab.
+fn restore_view_state(tab: &mut Tab, entry: &SessionTab) {
+    let len = tab.editor.document().len();
+    let caret = entry.caret.min(len);
+    let _ = tab.editor.set_caret(caret);
+    let lines = tab.editor.document().line_count();
+    tab.scroll_line = entry.scroll_line.min(lines.saturating_sub(1));
+    tab.reveal_caret = false;
+}
+
 impl eframe::App for FerriteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_window_close(ctx);
         self.handle_dropped_files(ctx);
+        self.handle_explorer_shortcuts(ctx);
         self.handle_shortcuts(ctx);
         self.refresh_match_cache();
         self.show_menu_bar(ctx);
@@ -1992,9 +3304,21 @@ impl eframe::App for FerriteApp {
             self.show_toolbar(ctx);
         }
         self.show_tab_bar(ctx);
+        if self.explorer_search.poll() {
+            self.explorer_selected_match = None;
+            ctx.request_repaint();
+        }
+        if self.explorer_search.is_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        self.poll_remote_tasks();
+        if self.remote.is_busy() || self.remote.queued_jobs() > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        self.poll_run_console(ctx);
         self.show_status_bar(ctx);
         self.show_find_dialog(ctx);
-        if self.config.show_workspace {
+        if self.config.show_workspace || self.config.show_remote_explorer {
             self.show_workspace_sidebar(ctx);
         }
         egui::CentralPanel::default()
@@ -2003,8 +3327,13 @@ impl eframe::App for FerriteApp {
         self.show_palette_window(ctx);
         self.show_goto_window(ctx);
         self.show_preferences_window(ctx);
+        self.show_ssh_window(ctx);
         self.show_info_windows(ctx);
+        self.show_run_console(ctx);
+        self.show_entry_dialog(ctx);
+        self.show_action_confirm_dialog(ctx);
         self.show_confirm_dialog(ctx);
+        self.autosave_tick(ctx);
         self.refresh_window_title();
     }
 }
@@ -2065,6 +3394,40 @@ mod tests {
     }
 
     #[test]
+    fn backup_names_are_stable_and_sanitized() {
+        let mut tab = Tab::new(1, Editor::from_text("hello"), "a/b:c*?.json", "plain");
+        let name = backup_file_name(&tab);
+        assert!(name.ends_with(".bak"));
+        assert!(!name.contains('/') && !name.contains(':') && !name.contains('*'));
+        assert_eq!(name, backup_file_name(&tab));
+        tab.editor.set_dirty(true);
+        assert_eq!(name, backup_file_name(&tab));
+        let other = Tab::new(2, Editor::from_text("x"), "a/b:c*?.json", "plain");
+        // Same display name, different untitled identity? same title collides by
+        // design; file-backed tabs with equal names differ by path hash.
+        assert_eq!(backup_file_name(&other), name);
+        let dir = std::env::temp_dir().join(format!("ferrite-bk-{}", std::process::id()));
+        write_backup_file(&dir, "sample-1.bak", b"data").expect("write backup");
+        assert_eq!(
+            std::fs::read(dir.join("sample-1.bak")).expect("read"),
+            b"data"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_name_validation_and_helpers() {
+        assert_eq!(safe_backup_name("notes-123.bak"), Some("notes-123.bak"));
+        assert_eq!(safe_backup_name("../evil.bak"), None);
+        assert_eq!(safe_backup_name("sub/evil.bak"), None);
+        assert_eq!(safe_backup_name(""), None);
+        assert_eq!(untitled_number("Untitled 12"), Some(12));
+        assert_eq!(untitled_number("notes.txt"), None);
+        assert_eq!(parse_line_ending("\r\n"), Some(LineEnding::CrLf));
+        assert_eq!(parse_line_ending("?"), None);
+    }
+
+    #[test]
     fn pending_close_defaults_are_stable() {
         let pending = PendingClose {
             queue: vec![1, 2],
@@ -2072,5 +3435,34 @@ mod tests {
         };
         assert_eq!(pending.queue.len(), 2);
         assert!(pending.exit_after);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reveal_path_strips_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!("ferrite-reveal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "x").expect("write file");
+        let canonical = std::fs::canonicalize(&file).expect("canonicalize");
+        let cleaned = strip_verbatim_prefix(canonical);
+        assert!(!cleaned.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            cleaned.file_name(),
+            Some(std::ffi::OsStr::new("sample.txt"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn explorer_select_arg_has_no_literal_quotes_or_verbatim_prefix() {
+        let arg = explorer_select_arg(Path::new(
+            r"\\?\D:\doc\sike\cwssp636 --仓库辅料领料-理由码.json",
+        ));
+        assert_eq!(
+            arg,
+            std::ffi::OsString::from(r"/select,D:\doc\sike\cwssp636 --仓库辅料领料-理由码.json")
+        );
     }
 }

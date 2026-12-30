@@ -23,6 +23,7 @@ It is organized as a Cargo workspace that cleanly separates the document engine 
 - **Column (rectangular) mode**: `Alt` + drag, or toggle Column Mode from the toolbar / status bar / menu. Type, `Tab`, `Enter`, `Backspace`/`Delete`, copy, cut and paste operate across every selected line. Multi-line edits are applied in a single engine `replace_many` batch and undo as one step.
 - **Find & replace**: a movable, Notepad++-style four-tab dialog (Find, Replace, Find in Files, Mark) with Normal / Extended (`\n`, `\r`, `\t`, `\xHH`, `\u{...}` escapes) / Regex (`$1` or `${name}` capture references, "match newline") modes, direction, match whole word, match case, wrap around, "in selection" scope, find/count, find in all open files (up to 2,000 listed hits), replace / replace all in one undo step, and 12-entry deduplicated history dropdowns. Find & Replace in Files skips VCS/dependency folders, caps single files at 8 MiB, writes changes atomically, and reloads unmodified open tabs.
 - **Language detection & syntax**: 30 built-in language definitions (Plain Text, Rust, C, C++, C#, Python, JavaScript, TypeScript, JSON, TOML, Markdown, HTML, XML, CSS, Go, Java, Kotlin, Swift, Ruby, PHP, Lua, Shell, PowerShell, Batch, SQL, YAML, INI, Diff, Dockerfile, Makefile). Files are matched by filename and extension automatically; the JSON family covers `.json`, `.jsonc`, `.json5`, `.jsonl`, `.ndjson`, `.geojson`, `.topojson`, `.webmanifest`, `.har`, `.ipynb`, `.code-workspace`, `.jsonld` and special filenames such as `.eslintrc`, `.prettierrc` and `composer.lock`, with comment highlighting and JSONC/JSON5 syntax support. Language packs can also be loaded from JSON without recompiling.
+- **Markdown rich-text editing**: Markdown tabs render as formatted rich text while the underlying file stays plain source — headings scale by level, `**bold**`/`*italic*`/`~~strike~~`/`` `code` ``/links/lists/blockquotes/fenced code blocks are styled, and markup markers are hidden on every line except the caret line, which reveals them dimmed for direct editing. Toggle with the status-bar `富文本` chip, *View → 切换 Markdown 富文本* or the command palette (`view.toggle_markdown_rich`); formatting is incremental, virtualized to the viewport and skipped for files above the highlight size limit.
 - **Code folding**: per-language folding strategies (braces, indentation, markup tags, Markdown headings), ignoring braces inside strings and comments, matching HTML/XML tag pairs while skipping void elements, and folding SQL parenthesized blocks. Handles `LF`, `CRLF` and `CR` line endings accurately. Click the `−`/`+` boxes in the 20 px fold gutter (with guide lines to the block end), use `Ctrl+Shift+[` for the current block, `Ctrl+Alt+[` / `Ctrl+Alt+]` or the toolbar buttons for fold all / unfold all. Files larger than 32 MiB skip folding scans to keep opening fast.
 - **Format & minify**: `Ctrl+Alt+F` to format, `Ctrl+Alt+M` to minify, or click the toolbar buttons. Supports JSON / JSONC / JSON5 / JSONL (line-by-line), **SQL**, and **XML / HTML**, using the language's indent style and the document's line endings.
   - JSON keeps key order and supports comments, trailing commas, single quotes and unquoted keys.
@@ -30,7 +31,7 @@ It is organized as a Cargo workspace that cleanly separates the document engine 
   - Truncated JSON tails are automatically completed when possible (the status bar notes `已自动补全不完整的末尾` / auto-completed incomplete tail); strict library functions `format_json` / `minify_json` never auto-repair.
   - SQL formatting breaks clauses, indents `AND`/`OR`, preserves string literals and keywords, and minification strips comments and extra whitespace.
   - Non-empty selections format only the selected range; full-document formatting undoes in one step and reports syntax errors with line/column in the status bar.
-- **Desktop UI**: built on `egui`/`eframe` (OpenGL) with a custom virtualized editor view, flat compact styling, a 27-icon tinted vector toolbar (including fold all / unfold all / format / minify), 9 menus with custom vector icons and toggle checkmarks, custom tab bar, rich status bar, lazy-loaded folder workspace sidebar, preferences window, command palette (`Ctrl+Shift+P`), dark/light themes, and a custom notepad icon embedded as a native Windows executable resource and window icon.
+- **Desktop UI**: built on `egui`/`eframe` (OpenGL) with a custom virtualized editor view, flat compact styling, a 28-icon tinted vector toolbar (including fold all / unfold all / format / minify), 9 menus with custom vector icons and toggle checkmarks, custom tab bar, rich status bar, lazy-loaded folder workspace sidebar, preferences window, command palette (`Ctrl+Shift+P`), dark/light themes, and a custom notepad icon embedded as a native Windows executable resource and window icon.
 - **Encodings**: detection, decoding and round-trip saving for UTF-8, UTF-8 with BOM, UTF-16 LE/BE, GB18030, Big5, Shift_JIS, EUC-KR and Windows-1252, plus LF / CRLF / CR line-ending conversion.
 - **Extensible**: every user action is a command. Supports declarative asset packs (`plugin.json` + `languages/*.json`) and native Rust plugins implementing `Plugin` with transactional command registration.
 
@@ -118,7 +119,10 @@ Exit codes: `0` on success (`search`: at least one match), `1` on runtime failur
 ![Main window](docs/images/main-window.png)
 
 - **Menus**: File, Edit, Search, View, Encoding, Language, Plugins, Settings, Help. Dropdown rows are custom-painted (22 px height, 14 px vector icons, right-aligned shortcuts, vector checkmarks on toggles).
-- **Toolbar**: 27 custom 16 px two-tone vector icons in 22 px compact buttons, grouped into Files | Clipboard | Undo/Redo | Find/Replace | Fold All/Unfold All | Format/Minify | View toggles | Zoom | Sidebar/Theme/Settings/Command Palette/Fullscreen, with tooltips and disabled states.
+- **Toolbar**: 28 custom 16 px two-tone vector icons in 22 px compact buttons, grouped into Files/Run | Clipboard | Undo/Redo | Find/Replace | Fold All/Unfold All | Format/Minify | View toggles | Zoom | Sidebar/Theme/Settings/Command Palette/Fullscreen, with tooltips and disabled states.
+- **Run current file**: the green Play toolbar button, *File → Run Current File*, the command palette or `F5` runs the active tab (unsaved edits are saved first; untitled documents prompt for a save location). HTML / HTM opens directly in the system default browser, while CMD / BAT, Shell (`.sh` / `.bash` / `.zsh`; on Windows via Git Bash when bash is installed), PowerShell, Python, Node.js, Ruby, PHP and Lua scripts open an in-app **working console** that shows the working directory, command line, live stdout/stderr (stderr in red, ANSI escapes stripped) and exit code, with Stop, Clear and Copy Output buttons. Extensionless scripts are detected from their shebang; SSH remote files cannot be run directly and show a hint.
+- **Session snapshot & backups** (like Notepad++): closing the window keeps every open tab, including untitled documents and unsaved edits, in `%APPDATA%/Ferrite/backup` so the next launch restores them exactly as they were (tab order, active tab, dirty markers, caret line/column and scroll position). Saving, discarding or closing a tab removes its backup; a crash still recovers the latest automatic backup.
+- **Context menus**: Notepad++-inspired right-click menus for the editor, tab bar and workspace sidebar. Right-clicking the editor places the caret at the pointer (keeping an existing selection when right-clicking inside it) and opens a custom popup that flips upward near the bottom edge, with grouped submenus (case/indent, line operations, folding/bookmarks, formatting, search/navigation, path copy), vector icons, shortcut hints and enabled/toggle states. Tab and sidebar menus offer save/reload/close variants, reveal in Explorer, and full-path / filename / directory copy. Both the local workspace explorer and the SSH remote explorer expose full file management: new file / new folder, rename, cut / copy / paste, move to…, copy to…, delete (with tab-impact confirmation and recursive folders), refresh, and copy path / name / directory; the remote explorer additionally uploads local files or folders, downloads files or folders, deletes saved connections, and streams recursive copies directly over SFTP. Open tabs follow renamed or moved files, and `F2` / `Delete` / `Ctrl+C/X/V` work while the pointer is over the sidebar.
 - **Find/Replace dialog**: draggable floating window with Find, Replace, Find in Files and Mark tabs, option chips, mode selectors, history dropdowns and clickable result lists.
 
 ![Find & Replace](docs/images/find-replace.png)
@@ -126,6 +130,7 @@ Exit codes: `0` on success (`search`: at least one match), `1` on runtime failur
 ![Column mode](docs/images/column-mode.png)
 ![Folding](docs/images/folding.png)
 ![Formatting](docs/images/formatting.png)
+![Markdown rich-text editing](docs/images/markdown-rich.png)
 
 ### Keyboard shortcuts
 
@@ -166,6 +171,8 @@ Configuration is stored at:
 
 Missing or corrupt files safely fall back to defaults (a corrupt file reports a non-fatal startup notice).
 
+Session state lives next to the config: `session.json` records the tab list (including untitled tabs, dirty flags, caret offsets and backup names) and `backup/*.bak` holds the edited contents of dirty buffers. Dirty buffers are backed up automatically about 0.7 s after typing stops (and at least every 4 s while typing continues), flushed on exit and removed once a tab is saved, discarded or closed. After a crash the last snapshot is restored on the next launch.
+
 | Field | Default | Description |
 |-------|---------|-------------|
 | `font_size` | `15.0` | Editor font size in logical pixels (10–36) |
@@ -174,8 +181,10 @@ Missing or corrupt files safely fall back to defaults (a corrupt file reports a 
 | `syntax_highlighting` | `true` | Enable syntax highlighting |
 | `highlight_limit_bytes` | `4194304` | Disable highlighting by default above this file size (64 KiB–256 MiB) |
 | `large_file_threshold_bytes` | `16777216` | Large-file mode indicator threshold |
-| `restore_session` | `false` | Reopen files from the last session at startup |
-| `recent_files` | `[]` | Recently opened files (up to 12 entries) |
+| `restore_session` | `true` | Notepad++-style session snapshot: keep and restore every open tab (order, active tab, untitled buffers), unsaved edits from `backup/`, and caret/scroll positions. Closing the window writes the snapshot and exits without prompting; a blank tab is created when no session was recorded (never opens the recent-files list) |
+| `session_files` | `[]` | Legacy file-only session list (fallback when `session.json` is absent), in tab order (up to 64 entries) |
+| `session_active` | `0` | Index of the active tab within `session_files` |
+| `recent_files` | `[]` | Recently opened files (up to 12 entries, managed independently of the session) |
 
 ## Plugins
 
@@ -192,7 +201,8 @@ Measured with `ferrite-cli bench` (release build, LTO, `codegen-units = 1`, warm
 | 256 MiB / 4,589,799 lines | 236.5 ms | 253.0 ms (1011.6 MiB/s) | 0.013 ms | 0.9 ms | 31.3 ms (8111.4 MiB/s, 47,317 hits) |
 
 - Median cold-start time: `ferrite-cli --version` 15.3 ms; `ferrite --version` (no window) 77.7 ms.
-- Release binary size (Windows): `ferrite-cli.exe` ~1.95 MiB (2,043,904 bytes), `ferrite.exe` ~5.99 MiB (6,284,800 bytes including the embedded notepad icon).
+- Release binary size (Windows): `ferrite-cli.exe` ~1.95 MiB (2,043,904 bytes), `ferrite.exe` ~6.25 MiB (6,552,064 bytes including the embedded notepad icon and Markdown rich-text mode).
+- Markdown rich-text projection runs at ~94 MiB/s (0.78 µs per typical line); moving the caret only re-projects the old and new caret lines.
 - Scanning folding regions on a real 24.3 MB SQL file takes ~32 ms (201 fold regions). Numbers vary by roughly ±15% depending on background load. Details and reproduction steps: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) (in Chinese).
 
 ## Quality & testing

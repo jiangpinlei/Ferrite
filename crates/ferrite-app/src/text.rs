@@ -27,6 +27,8 @@ pub(crate) struct DisplayLine {
     pub(crate) expanded: bool,
     /// `true` when spaces are drawn as middle dots.
     pub(crate) whitespace: bool,
+    /// Rich-text projection for Markdown lines; `None` for plain lines.
+    pub(crate) rich: Option<crate::markdown::RichLine>,
 }
 
 impl DisplayLine {
@@ -90,6 +92,7 @@ pub(crate) fn build_display_line(
             truncated_at,
             expanded: false,
             whitespace: false,
+            rich: None,
         };
     }
 
@@ -145,6 +148,7 @@ pub(crate) fn build_display_line(
         truncated_at,
         expanded: true,
         whitespace: show_whitespace,
+        rich: None,
     }
 }
 
@@ -159,6 +163,9 @@ fn map_boundary(boundary: &[(usize, usize)], orig: usize, fallback: usize) -> us
 
 /// Maps an original line byte offset to a byte offset in `line.display`.
 pub(crate) fn orig_to_display(line: &DisplayLine, orig_byte: usize, tab_width: usize) -> usize {
+    if let Some(rich) = &line.rich {
+        return rich.orig_to_display(orig_byte);
+    }
     if orig_byte >= line.truncated_at {
         return line.display.len();
     }
@@ -198,6 +205,9 @@ pub(crate) fn orig_to_display(line: &DisplayLine, orig_byte: usize, tab_width: u
 /// to the nearer side of the mapped source character. Offsets past the
 /// truncation point clamp to [`DisplayLine::truncated_at`].
 pub(crate) fn display_to_orig(line: &DisplayLine, display_byte: usize, tab_width: usize) -> usize {
+    if let Some(rich) = &line.rich {
+        return rich.display_to_orig(display_byte);
+    }
     let display_byte = display_byte.min(line.display.len());
     if !line.expanded {
         return display_byte.min(line.truncated_at).min(line.text.len());

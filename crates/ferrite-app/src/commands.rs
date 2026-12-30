@@ -1,8 +1,10 @@
 //! Built-in commands shared by menus, shortcuts and the command palette.
 
+use std::path::Path;
+
 use ferrite_core::{Encoding, LineEnding};
 
-use crate::app::{FerriteApp, PrefTab};
+use crate::app::{reveal_in_file_manager, FerriteApp, PrefTab};
 
 /// A statically registered command handled directly by [`FerriteApp`].
 pub(crate) struct BuiltinCommand {
@@ -43,11 +45,25 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         action: FerriteApp::cmd_open_folder,
     },
     BuiltinCommand {
+        id: "file.open_ssh",
+        title: "SSH 远程连接…",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_open_ssh,
+    },
+    BuiltinCommand {
         id: "file.reload",
         title: "从磁盘重新加载",
         category: "文件",
         shortcut: Some("Ctrl+R"),
         action: FerriteApp::cmd_reload,
+    },
+    BuiltinCommand {
+        id: "file.run",
+        title: "运行当前文件",
+        category: "文件",
+        shortcut: Some("F5"),
+        action: FerriteApp::cmd_run,
     },
     BuiltinCommand {
         id: "file.save",
@@ -78,6 +94,20 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         action: FerriteApp::cmd_close_tab,
     },
     BuiltinCommand {
+        id: "file.close_left",
+        title: "关闭左侧标签页",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_close_left,
+    },
+    BuiltinCommand {
+        id: "file.close_right",
+        title: "关闭右侧标签页",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_close_right,
+    },
+    BuiltinCommand {
         id: "file.close_others",
         title: "关闭其他标签页",
         category: "文件",
@@ -90,6 +120,41 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         category: "文件",
         shortcut: None,
         action: FerriteApp::cmd_close_all,
+    },
+    BuiltinCommand {
+        id: "file.close_unchanged",
+        title: "关闭未修改的标签页",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_close_unchanged,
+    },
+    BuiltinCommand {
+        id: "file.open_containing_folder",
+        title: "打开文件所在文件夹",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_open_containing_folder,
+    },
+    BuiltinCommand {
+        id: "edit.copy_path",
+        title: "复制完整路径",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_copy_path,
+    },
+    BuiltinCommand {
+        id: "edit.copy_filename",
+        title: "复制文件名",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_copy_filename,
+    },
+    BuiltinCommand {
+        id: "edit.copy_directory",
+        title: "复制所在目录路径",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_copy_directory,
     },
     BuiltinCommand {
         id: "file.exit",
@@ -417,6 +482,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         action: FerriteApp::cmd_toggle_indent_guides,
     },
     BuiltinCommand {
+        id: "view.toggle_markdown_rich",
+        title: "切换 Markdown 富文本",
+        category: "视图",
+        shortcut: None,
+        action: FerriteApp::cmd_toggle_markdown_rich,
+    },
+    BuiltinCommand {
         id: "view.toggle_toolbar",
         title: "切换工具栏",
         category: "视图",
@@ -642,8 +714,16 @@ impl FerriteApp {
         self.open_folder_dialog();
     }
 
+    pub(crate) fn cmd_open_ssh(&mut self) {
+        self.remote.open_dialog();
+    }
+
     pub(crate) fn cmd_reload(&mut self) {
         self.reload_active();
+    }
+
+    pub(crate) fn cmd_run(&mut self) {
+        self.run_active_file();
     }
 
     pub(crate) fn cmd_save(&mut self) {
@@ -662,12 +742,85 @@ impl FerriteApp {
         self.request_close_active();
     }
 
+    pub(crate) fn cmd_close_left(&mut self) {
+        self.close_tabs_left_of(self.active);
+    }
+
+    pub(crate) fn cmd_close_right(&mut self) {
+        self.close_tabs_right_of(self.active);
+    }
+
     pub(crate) fn cmd_close_others(&mut self) {
         self.close_other_tabs();
     }
 
     pub(crate) fn cmd_close_all(&mut self) {
         self.close_all_tabs();
+    }
+
+    pub(crate) fn cmd_close_unchanged(&mut self) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.editor.is_dirty())
+            .map(|tab| tab.id)
+            .collect();
+        if !ids.is_empty() {
+            self.request_close_tabs(ids, false);
+        }
+    }
+
+    /// Copies the current document's full path, file name or parent directory
+    /// to the system clipboard.
+    fn copy_active_path(&mut self, kind: &str) {
+        let Some(path) = self
+            .active_tab()
+            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+        else {
+            self.status_message = "当前标签页尚未保存，无法复制路径".to_owned();
+            return;
+        };
+        let text = match kind {
+            "filename" => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            "directory" => path
+                .parent()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+            _ => path.display().to_string(),
+        };
+        self.ctx.copy_text(text.clone());
+        self.status_message = format!("已复制{kind}：{text}");
+    }
+
+    pub(crate) fn cmd_copy_path(&mut self) {
+        self.copy_active_path("完整路径");
+    }
+
+    pub(crate) fn cmd_copy_filename(&mut self) {
+        self.copy_active_path("文件名");
+    }
+
+    pub(crate) fn cmd_copy_directory(&mut self) {
+        self.copy_active_path("所在目录路径");
+    }
+
+    pub(crate) fn cmd_open_containing_folder(&mut self) {
+        let Some(path) = self
+            .active_tab()
+            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+        else {
+            self.status_message = "当前标签页尚未保存，无法打开所在文件夹".to_owned();
+            return;
+        };
+        match reveal_in_file_manager(&path) {
+            Ok(()) => self.status_message = format!("已打开所在文件夹：{}", path.display()),
+            Err(err) => {
+                self.status_message = format!("打开所在文件夹失败：{}", err);
+            }
+        }
     }
 
     pub(crate) fn cmd_exit(&mut self) {
@@ -1120,6 +1273,10 @@ impl FerriteApp {
 
     pub(crate) fn cmd_toggle_indent_guides(&mut self) {
         self.toggle_indent_guides();
+    }
+
+    pub(crate) fn cmd_toggle_markdown_rich(&mut self) {
+        self.toggle_markdown_rich();
     }
 
     pub(crate) fn cmd_toggle_toolbar(&mut self) {

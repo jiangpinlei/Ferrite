@@ -60,7 +60,7 @@ metadata(len) → MappedFile::open(path, 0, len)
   → LineEnding::detect（读取文件头部探测字节）
 ```
 
-非 UTF-8 文件在打开时由 `encoding` 模块探测并按 `Encoding` 解码为 UTF-8 存入 `Origin::Memory`，回写时通过 `encode_chunk` 分块编码到临时文件再原子替换。
+非 UTF-8 文件在打开时由 `encoding` 模块探测并按 `Encoding` 解码为 UTF-8 存入 `Origin::Memory`，回写时通过 `encode_chunk` 分块编码到临时文件再原子替换。UTF-8 文件默认走 `Origin::Mapped` 零拷贝内存映射；`Document::save` 在原子替换前调用 `PieceTable::detach_from_file` 把原始字节复制为 `Origin::Memory` 并释放映射（Windows 在映射仍存活时拒绝覆盖重命名目标文件）。
 
 ### 行索引
 
@@ -144,33 +144,37 @@ metadata(len) → MappedFile::open(path, 0, len)
 
 | 模块 | 职责 |
 |------|------|
-| `app.rs` | `FerriteApp` 状态、文件打开/保存、标签生命周期、命令执行、快捷键分发、浮动窗口开关 |
-| `commands.rs` | `BUILTIN_COMMANDS` 命令表（74 条，含折叠与格式化命令）与编辑操作封装 |
+| `app.rs` | `FerriteApp` 状态、文件打开/保存、标签生命周期、命令执行、快捷键分发、浮动窗口开关；SSH 连接的新增/编辑/删除保存到配置、常驻远程资源管理器的连接展开/目录懒加载/重试/刷新、后台单 worker 队列轮询（下载优先于列目录，其次为远程新建文件）、新建文件弹窗状态（本地/远程统一的文件名校验、独占创建与失败回显）、会话恢复与保存回传 |
+| `remote.rs` | SSH 远程文件后端：`RemoteState`（连接表单、每连接 `RemoteTree { expanded, expanded_dirs, listings }`、内存密码与主机绑定、单 worker 任务队列 `pending_lists`/`pending_fetches`/`pending_creates` 与 `mpsc` 接收器）、`SshConnection` 表单校验、`RemoteLocation` 目标校验、缓存路径（`<config_dir>/remote-cache/<fnv64>/<name>`）、密码认证时通过自身 `FERRITE_SSH_ASKPASS` 助手读取临时 secret 文件输出口令（`SSH_ASKPASS_REQUIRE=force`）。网络层为持久 `ssh -s sftp` 子进程 + 自实现最小 SFTP v3 客户端（`SftpSession`：INIT/VERSION、OPENDIR/READDIR/CLOSE、STAT 跟随 symlink、OPEN/READ/WRITE/CLOSE、ATTRS 解析），支持在远端目录创建空文件（STAT 查重后 `OPEN(WRITE\|CREATE\|EXCL)` 再 CLOSE）；按 `user@host:port` + 密码哈希在全局会话池复用连接，失败断线时剔除并重连一次，`close_all_sessions` 在退出时回收子进程；只有展开目录/打开/保存/新建远程文件才访问网络 |
+| `remote_panel.rs` | 常驻左侧 SSH 远程资源管理器（与本地资源管理器共用 `ferrite_workspace_sidebar`，由持久化开关 `show_remote_explorer` 二选一）：连接为根节点，目录懒加载递归缩进显示，加载中/失败重试/空目录提示，文件点击打开到编辑器并高亮活动远端文件；紧凑 21 px 行高 + 共享点状层级连接线 + 黄色文件夹与简洁文件图标；右键连接根或目录可“新建文件…”，右键文件可打开 / 复制远程路径；头部提供收起、刷新已展开目录、新建连接与切换本地资源管理器 |
+| `commands.rs` | `BUILTIN_COMMANDS` 命令表（75 条，含折叠、格式化与 Markdown 富文本开关）与编辑操作封装 |
 | `column.rs` | 列模式（矩形选择）几何与编辑：`ColumnPoint` / `ColumnSelection` / `ColumnBounds`、字符列到字节偏移、逐行列块替换/插入/删除、列块复制文本、方向键与 `Home`/`End` 调整列选区 |
 | `folding.rs` | 代码折叠：`FoldRegion` / `FoldingState` / `FoldStyle`，按花括号/缩进/标记/标题四类扫描（含 CRLF/CR 行号）可折叠区域，隐藏区间与可见行序映射、编辑后增量平移与折叠状态同步 |
-| `panels.rs` | 菜单栏、工具栏、标签栏、状态栏（含按语言适配的缩进显示）、四标签查找/替换浮动弹窗（查找、替换、文件查找、标记与结果列表）、工作区侧栏、首选项、命令面板、跳转、信息窗口、确认对话框 |
+| `panels.rs` | 菜单栏、工具栏、标签栏、状态栏（含按语言适配的缩进显示；状态消息限定宽度截断并支持悬停查看全文）、四标签查找/替换浮动弹窗（查找、替换、文件查找、标记与结果列表）、工作区侧栏、新建文件弹窗、首选项、命令面板、跳转、信息窗口、确认对话框 |
 | `view.rs` | 自绘编辑器视图：布局、软换行、折叠槽与折叠胶囊、输入事件（含引号策略与智能换行）、选择与光标、列选区与多光标绘制、绘制 |
 | `tabs.rs` | 标签与 `HighlightCache`（显示行缓存、词法检查点、增量失效）；标签还保存折叠、书签与被“标记全部匹配”选中的 `marks` 区间（按编辑 revision 失效） |
-| `text.rs` | 行投影（Tab 展开、空白字符可视化、截断）与偏移映射 |
+| `text.rs` | 行投影（Tab 展开、空白字符可视化、截断）与偏移映射；`DisplayLine.rich` 保存 Markdown 富文本投影 |
+| `markdown.rs` | Markdown 富文本行投影：块级（标题/引用/列表/代码围栏）与行内（粗体/斜体/删除线/行内代码/链接）解析、源码到显示字节的边界映射 `RichLine`（隐藏或替换标记后仍可逆映射光标与选区） |
 | `theme.rs` | 深/浅两套 `Palette`（含 `mark_bg` 标记底色）、`accent_alpha`、egui 样式（紧凑字号 12.5/11、按钮内边距 7×2、交互尺寸 30×18）与主题固定 |
 | `icons.rs` | 自绘矢量图标：单色 `paint_icon`（全部下拉菜单行的 14px 图标与工具栏禁用态/占位）与双色 `paint_icon_tinted`（固定色板 `t`：纸张、蓝、绿、琥珀、红、钢灰，工具栏 27 个图标各自的着色绘制函数）；菜单图标覆盖全部内置命令（行号、自动换行、空白字符、列模式、`</>` 语法高亮、当前行、缩进参考线、工具栏、A/a 大小写、橡皮擦、排序、折叠 `−`/`+`、全部折叠/展开、格式化花括号、压缩箭头、书签箭头、撤销/重做、查找下一个/上一个、在文件中查找、`#` 计数、标记笔、键盘、信息、插件插头、退出电源等）；`paint_check_mark` 用矢量折线绘制勾选标记，替代 UI 字体中缺失的 `✓` 字形（此前会渲染成空方框） |
-| `workspace.rs` | 文件夹工作区：目录读取、懒加载树、排序与刷新 |
+| `workspace.rs` | 文件夹工作区：目录读取、懒加载树、排序与刷新；`expand` / `reload_dir` 支持新建文件后展开目标目录并只重读该目录 |
 | `find_files.rs` | 递归文件搜索与在文件中替换：`walk_text_files` 统一遍历（跳过 `.git`/`.hg`/`.svn`/`node_modules`/`target`、单文件 8 MiB 上限、NUL 判定二进制）、`search_folder` 结果分组、`replace_folder` 逐文件 `replace_all` + `Editor::save_as` 原子写回、`DEFAULT_MAX_HITS = 5_000` 超限中止与错误收集 |
-| `fonts.rs` | 系统字体探测、魔数校验与 egui 字体注册 |
+| `fonts.rs` | 系统字体探测、魔数校验与 egui 字体注册；等宽族首选 Consolas（参考 Notepad++）、回退 Cascadia Mono；`line_number_font` 生成行号专用字号（编辑器字号的 85%，10–30px 钳制）；额外注册粗体/斜体命名字体族（`consolab`/`consolai`/`segoeuib`/`segoeuii` 等，缺失时回退常规字体链）供富文本使用 |
 | `icon.rs` | 窗口运行时图标：嵌入 `assets/icon_64.rgba`（64×64 RGBA 记事本图案）；`assets/` 下由 `scripts/generate_icon.py` 生成 `icon.ico`（16–256px 多尺寸）与 `icon.png`，`build.rs` 将 `icon.ico` 在纯 Rust 下编译为含 `.rsrc` 节与 `ADDR32NB` 重定位的 x86-64 COFF 对象并通过 `cargo:rustc-link-arg` 链接进 EXE（原生 `RT_ICON`/`RT_GROUP_ICON` 资源，无需 `rc.exe`/`windres`） |
 
 ### 启动流程
 
 1. 配置 `eframe::NativeOptions`（1100×720 初始窗口、520×320 最小尺寸、应用 id `ferrite`、拖放与窗口图标）。
-2. `FerriteApp::new`：加载主题、系统字体（等宽 `CascadiaMono.ttf`/`consola.ttf` 等 → `ferrite_mono`，UI 字体 `segoeui.ttf` 等 → `ferrite_ui`，CJK 字体 `msyh.ttc`/`Deng.ttf`/`simhei.ttf` 等 → `ferrite_cjk`，逐个校验字体魔数防止加载非法数据）；读取配置；注册内置插件；扫描用户插件目录；按命令行文件、会话恢复或新建空标签初始化。
+2. `FerriteApp::new`：加载主题、系统字体（等宽首选 `consola.ttf`（Notepad++ 风格）后接 `CascadiaMono.ttf` → `ferrite_mono`，UI 字体 `segoeui.ttf` 等 → `ferrite_ui`，CJK 字体 `msyh.ttc`/`Deng.ttf`/`simhei.ttf` 等 → `ferrite_cjk`，逐个校验字体魔数防止加载非法数据）；`fonts::line_number_font` 为行号提供编辑器字号 85% 的常规等宽字体；读取配置；注册内置插件；扫描用户插件目录；按命令行文件、会话恢复或新建空标签初始化。
 3. 每帧 `update` 顺序：处理窗口关闭请求 → 处理拖放文件 → 快捷键 → 刷新匹配缓存 → 菜单栏 → 工具栏 → 标签栏 → 状态栏 → 查找/替换弹窗（含文件查找与标记标签）→ 工作区侧栏（若启用）→ 中央编辑区 → 命令面板/跳转/首选项/信息窗口/确认对话框 → 刷新窗口标题。
 
 ### 自绘虚拟化编辑器
 
 编辑区不使用现成的多行文本框，而是自绘以保证大文件下的可控开销：
 
-- `text.rs`：把一行文本投影为 `DisplayLine { text, display, spans, truncated_at, expanded }`——Tab 展开为对齐到 `tab_width` 的空格并把 token span 重映射到展开后的偏移；开启“显示空白字符”时用 `·`/`→` 标记空格与 Tab（光标行换行符用 `↵` 单独绘制）；单行最多投影原 32 KiB（`MAX_DISPLAY_BYTES`），超出按字符边界截断并追加 `…`；同时提供 `orig_to_display`、`display_to_orig`（供点击/选区把显示偏移逆映射回文档字节）、`x_at_display_byte`、`byte_at_x`（测试用参考实现）、`word_range_at`（双击选词）。
-- `tabs.rs`：`HighlightCache` 是渲染的支撑结构：
+- `text.rs`：把一行文本投影为 `DisplayLine { text, display, spans, truncated_at, expanded, rich }`——Tab 展开为对齐到 `tab_width` 的空格并把 token span 重映射到展开后的偏移；开启“显示空白字符”时用 `·`/`→` 标记空格与 Tab（光标行换行符用 `↵` 单独绘制）；单行最多投影原 32 KiB（`MAX_DISPLAY_BYTES`），超出按字符边界截断并追加 `…`；同时提供 `orig_to_display`、`display_to_orig`（供点击/选区把显示偏移逆映射回文档字节，富文本行改走 `RichLine` 的边界表）、`x_at_display_byte`、`byte_at_x`（测试用参考实现）、`word_range_at`（双击选词）。
+- `markdown.rs`：`build_rich_line(text, code_block, active, tab_width)` 把 Markdown 源码行投影为富文本 `DisplayLine`：识别 ATX 标题（1–6 个 `#`）、引用块 `>`、无序/有序列表、代码围栏行，并把行内 `**粗体**`、`*斜体*`、`***粗斜体***`、`~~删除线~~`、`` `行内代码` ``、`[文字](url)` / `![alt](url)` 解析为带样式的片段。非光标行隐藏标记（标题 `# `、强调符号、链接目标、引用 `>`；列表 `-` 替换为 `•`），光标行（`active`）保留源码并以 `marker` 样式淡显。`RichLine` 保存每个源码字符边界到显示字节的映射表 `map`、显示坐标样式区间 `spans`、`quote`/`code_block` 标志；`orig_to_display` / `display_to_orig` 基于该表在隐藏或替换字符后仍能把光标、选区、查找匹配与点击位置准确对应回源码字节。`HighlightCache` 在富文本模式下以 `rich_caret` 为键：光标行变化时只失效旧、新两行，其余缓存保持有效；语言特征 `LanguageFlavor::Markdown`、`AppConfig::markdown_rich` 与高亮开关/大小上限共同决定是否启用。`view.rs` 的 `build_rich_job` 据此生成 `LayoutJob`：正文用比例字体、标题按级别放大的粗体、代码用等宽字体加 `code_bg` 底色、链接带强调色下划线、删除线渲染贯穿线；`view.rs` 还绘制代码块整行底色与引用块左侧竖条，并在富文本行跳过缩进参考线与括号匹配高亮，光标水平位置改由实际 `Galley` 查询。
+- `tabs.rs`：`HighlightCache` 是渲染的支撑结构（富文本 Markdown 另按 `rich_caret` 增量失效）：
   - 只缓存可视行 ± 256 行的 `DisplayLine`，总数超过 16,384 时回收远离视口的条目；
   - 每 128 行保存一个 `LexerState` 检查点，滚动到任意位置最多回溯 128 行重新词法化；
   - `Tab::sync_highlight` 根据 `Editor::revision` 与 `last_edit_offset` 仅从受影响行向下失效；语言、Tab 宽度或高亮开关变化时整体重置。

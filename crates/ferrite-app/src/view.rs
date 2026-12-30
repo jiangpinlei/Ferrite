@@ -19,10 +19,11 @@ use eframe::egui::{
     Shape, Stroke,
 };
 use ferrite_core::{Document, Motion};
-use ferrite_syntax::TokenKind;
+use ferrite_syntax::{LanguageFlavor, TokenKind};
 
 use crate::app::FerriteApp;
 use crate::column::{self, ColumnPoint, ColumnSelection};
+use crate::markdown::{heading_scale, RichLine, RichStyle};
 use crate::tabs::Tab;
 use crate::text::{display_to_orig, orig_to_display, word_range_at, DisplayLine};
 use crate::theme::Palette;
@@ -48,6 +49,120 @@ const MAX_GUIDES: usize = 32;
 const BRACKET_SCAN_LINES: usize = 2000;
 /// Byte cap on the window scanned for matching brackets.
 const BRACKET_SCAN_BYTES: usize = 256 * 1024;
+/// Width of the vertical scrollbar hit area on the editor's right edge.
+const SCROLLBAR_WIDTH: f32 = 12.0;
+/// Width of the draggable scrollbar thumb, centred in its track.
+const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
+/// Minimum thumb length so it stays grabbable on very long documents.
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+/// Vertical inset of the thumb from the top and bottom of the editor.
+const SCROLLBAR_MARGIN: f32 = 2.0;
+
+/// Resolved layout of the vertical scrollbar for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollbarGeometry {
+    /// Full-height interaction strip along the right edge of the editor.
+    track: Rect,
+    /// Draggable thumb inside the track.
+    thumb: Rect,
+    /// Top of the thumb's travel range.
+    inner_top: f32,
+    /// Bottom of the thumb's travel range.
+    inner_bottom: f32,
+    /// Largest scroll offset, in visible rows, where the last row still sits
+    /// at the bottom of the viewport.
+    max_offset_rows: f32,
+}
+
+impl ScrollbarGeometry {
+    /// Distance the thumb travels from the top to the bottom, in points.
+    fn travel(&self) -> f32 {
+        (self.inner_bottom - self.inner_top - self.thumb.height()).max(0.0)
+    }
+}
+
+/// Computes the vertical scrollbar geometry, or `None` when the viewport is
+/// too short to hold a track.
+///
+/// `top_row` is the fractional index of the first visible row. The thumb is
+/// positioned so dragging it to the bottom scrolls the last row to the bottom
+/// of the viewport, matching what users expect from a scrollbar. When every
+/// row already fits, the thumb fills the whole track so the scrollbar stays
+/// visible and the layout does not jump as a document grows past one screen.
+fn scrollbar_geometry(
+    viewport: Rect,
+    visible_rows: usize,
+    total_rows: usize,
+    top_row: f32,
+) -> Option<ScrollbarGeometry> {
+    let visible_rows = visible_rows.max(1);
+    let total_rows = total_rows.max(1);
+    let usable_height = viewport.height() - SCROLLBAR_MARGIN * 2.0;
+    if usable_height <= 0.0 {
+        return None;
+    }
+    let track = Rect::from_min_max(
+        pos2(viewport.right() - SCROLLBAR_WIDTH, viewport.top()),
+        viewport.max,
+    );
+    let inner_top = track.top() + SCROLLBAR_MARGIN;
+    let inner_bottom = track.bottom() - SCROLLBAR_MARGIN;
+    let ratio = (visible_rows as f32 / total_rows as f32).clamp(0.0, 1.0);
+    let thumb_height =
+        (usable_height * ratio).clamp(SCROLLBAR_MIN_THUMB.min(usable_height), usable_height);
+    let travel = (usable_height - thumb_height).max(0.0);
+    let max_offset_rows = total_rows.saturating_sub(visible_rows) as f32;
+    let progress = if max_offset_rows > 0.0 && top_row.is_finite() {
+        (top_row / max_offset_rows).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_top = inner_top + travel * progress;
+    let center_x = track.center().x;
+    let thumb = Rect::from_min_max(
+        pos2(center_x - SCROLLBAR_THUMB_WIDTH * 0.5, thumb_top),
+        pos2(
+            center_x + SCROLLBAR_THUMB_WIDTH * 0.5,
+            thumb_top + thumb_height,
+        ),
+    );
+    Some(ScrollbarGeometry {
+        track,
+        thumb,
+        inner_top,
+        inner_bottom,
+        max_offset_rows,
+    })
+}
+
+/// Scroll position of `tab` as a fractional index of the top visible row.
+fn scroll_top_row(tab: &Tab, word_wrap: bool, line_count: usize) -> f32 {
+    let last_line = line_count.saturating_sub(1);
+    let fractional = if word_wrap {
+        0.0
+    } else {
+        tab.scroll_frac.clamp(0.0, 1.0)
+    };
+    let ordinal = tab.folding.visible_ordinal(tab.scroll_line.min(last_line));
+    ordinal as f32 + fractional
+}
+
+/// Builds the scrollbar for the active editor viewport.
+///
+/// Rows are counted in visible-line space so folded blocks collapse just as
+/// they do when scrolling; with soft wrap the count is over logical lines,
+/// which is an approximation since wrapped lines take several rows.
+fn editor_scrollbar(
+    tab: &Tab,
+    viewport: Rect,
+    visible_rows: usize,
+    line_count: usize,
+    word_wrap: bool,
+) -> Option<ScrollbarGeometry> {
+    let total_rows = tab.folding.visible_count(line_count);
+    let top_row = scroll_top_row(tab, word_wrap, line_count);
+    scrollbar_geometry(viewport, visible_rows, total_rows, top_row)
+}
 
 /// Returns the stable id of the editor view widget.
 pub(crate) fn editor_view_id() -> egui::Id {
@@ -84,6 +199,9 @@ fn build_line_job(
     font_id: &FontId,
     wrap_width: Option<f32>,
 ) -> LayoutJob {
+    if let Some(rich) = &line.rich {
+        return build_rich_job(palette, line, rich, font_id.size, wrap_width);
+    }
     let mut job = LayoutJob::default();
     job.wrap.max_width = match wrap_width {
         Some(width) if width.is_finite() && width > 1.0 => width,
@@ -124,6 +242,94 @@ fn build_line_job(
         if let Some(tail) = display.get(pos..) {
             job.append(tail, 0.0, format(palette.fg));
         }
+    }
+    job
+}
+
+/// Builds the layout job for a rich Markdown line.
+///
+/// Body text uses the proportional UI face, code switches to monospace with a
+/// subtle background, headings scale by level and bold/italic spans pick the
+/// named font families installed by [`crate::fonts`].
+fn build_rich_job(
+    palette: &Palette,
+    line: &DisplayLine,
+    rich: &RichLine,
+    base_size: f32,
+    wrap_width: Option<f32>,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = match wrap_width {
+        Some(width) if width.is_finite() && width > 1.0 => width,
+        _ => f32::INFINITY,
+    };
+    let display = line.display.as_str();
+    let format = |style: RichStyle| -> TextFormat {
+        let mono = style.code || rich.code_block;
+        let scale = if style.code || rich.code_block {
+            heading_scale(style.heading) * 0.94
+        } else {
+            heading_scale(style.heading)
+        };
+        let color = if style.marker {
+            palette.gutter_fg
+        } else if style.link {
+            palette.token_color(TokenKind::Link)
+        } else if style.accent {
+            palette.accent
+        } else if style.heading > 0 {
+            palette.token_color(TokenKind::Heading)
+        } else if style.code || rich.code_block {
+            palette.token_color(TokenKind::String)
+        } else if style.quote || rich.quote {
+            palette.gutter_fg
+        } else {
+            palette.fg
+        };
+        let font_id = crate::fonts::rich_font(base_size * scale, mono, style.bold, style.italic);
+        let mut text_format = TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        };
+        if (style.code || rich.code_block) && !style.marker {
+            text_format.background = palette.code_bg;
+        }
+        if style.link {
+            text_format.underline = Stroke::new(1.0_f32, color);
+        }
+        if style.strike {
+            text_format.strikethrough = Stroke::new(1.0_f32, color);
+        }
+        text_format
+    };
+    let base = RichStyle {
+        quote: rich.quote,
+        ..Default::default()
+    };
+    let mut pos = 0usize;
+    for span in &rich.spans {
+        let start = span.start.min(display.len()).max(pos);
+        let end = span.end.min(display.len()).max(start);
+        if start > pos {
+            if let Some(gap) = display.get(pos..start) {
+                job.append(gap, 0.0, format(base));
+            }
+        }
+        if end > start {
+            if let Some(segment) = display.get(start..end) {
+                job.append(segment, 0.0, format(span.style));
+            }
+        }
+        pos = end.max(pos);
+    }
+    if pos < display.len() {
+        if let Some(tail) = display.get(pos..) {
+            job.append(tail, 0.0, format(base));
+        }
+    }
+    if display.is_empty() {
+        job.append("", 0.0, format(base));
     }
     job
 }
@@ -737,11 +943,17 @@ impl FerriteApp {
         }
 
         let font_id = FontId::monospace(self.config.font_size);
-        let (space_w, row_height) = ui
-            .ctx()
-            .fonts(|fonts| (fonts.glyph_width(&font_id, ' '), fonts.row_height(&font_id)));
+        let number_font = crate::fonts::line_number_font(self.config.font_size);
+        let (space_w, row_height, number_digit_w) = ui.ctx().fonts(|fonts| {
+            (
+                fonts.glyph_width(&font_id, ' '),
+                fonts.row_height(&font_id),
+                fonts.glyph_width(&number_font, '0'),
+            )
+        });
         let space_w = space_w.max(1.0);
         let row_height = row_height.max(1.0);
+        let number_digit_w = number_digit_w.max(1.0);
 
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
@@ -759,6 +971,7 @@ impl FerriteApp {
         if word_wrap {
             tab.scroll_frac = 0.0;
         }
+        let visible_rows = ((rect.height() / row_height).floor() as usize).max(1);
 
         // Mouse wheel scrolling.
         if hovered {
@@ -776,6 +989,57 @@ impl FerriteApp {
                 ui.ctx().request_repaint();
             }
         }
+
+        // Vertical scrollbar on the right edge: clicking or dragging the
+        // thumb scrolls, clicking the track jumps the thumb under the cursor.
+        let scrollbar = editor_scrollbar(tab, rect, visible_rows, line_count, word_wrap);
+        let pointer_over_scrollbar =
+            scrollbar.is_some_and(|bar| pointer.is_some_and(|pos| bar.track.contains(pos)));
+        let scrollbar_hovered = hovered && pointer_over_scrollbar;
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        if let Some(bar) = scrollbar {
+            if let Some(pos) = press_pos.filter(|pos| bar.track.contains(*pos)) {
+                let grab = if bar.thumb.contains(pos) {
+                    pos.y - bar.thumb.top()
+                } else {
+                    // Keep the thumb centred under the pointer, then continue
+                    // dragging from there so a track click doubles as a jump.
+                    bar.thumb.height() * 0.5
+                };
+                self.scrollbar_drag = Some(grab);
+            }
+            if primary_down {
+                if let (Some(grab), Some(pos)) = (self.scrollbar_drag, pointer) {
+                    let travel = bar.travel();
+                    let progress = if travel > 0.0 {
+                        ((pos.y - grab - bar.inner_top) / travel).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let target_row = progress * bar.max_offset_rows;
+                    let current_row = scroll_top_row(tab, word_wrap, line_count);
+                    let delta = (target_row - current_row) * row_height;
+                    if delta != 0.0 {
+                        scroll_by_pixels(tab, delta, row_height, line_count);
+                        if word_wrap {
+                            tab.scroll_frac = 0.0;
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+        if !primary_down {
+            self.scrollbar_drag = None;
+        }
+        if self.scrollbar_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if scrollbar_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Default);
+        }
+        // Presses on the scrollbar must never place the caret or start a
+        // selection in the text underneath it.
+        let press_pos = press_pos.filter(|_| !pointer_over_scrollbar);
 
         // Keyboard editing and navigation.
         if focused && press_pos.is_none() {
@@ -953,6 +1217,8 @@ impl FerriteApp {
 
         tab.sync_highlight();
         let folding_language = self.registry.find(&tab.language_id);
+        let markdown_language = folding_language
+            .is_some_and(|language| language.definition().flavor == LanguageFlavor::Markdown);
         tab.sync_folding(folding_language);
         let caret_line_synced = tab.editor.caret_line_col().0;
         if tab.folding.is_hidden(caret_line_synced) {
@@ -961,7 +1227,7 @@ impl FerriteApp {
 
         let digits = line_count.to_string().len().max(1);
         let numbers_width = if show_line_numbers {
-            digits as f32 * space_w + GUTTER_RIGHT_PADDING
+            digits as f32 * number_digit_w + GUTTER_RIGHT_PADDING
         } else {
             0.0
         };
@@ -972,7 +1238,6 @@ impl FerriteApp {
         let last_line = line_count.saturating_sub(1);
 
         // Reveal the caret vertically before deciding which lines to lay out.
-        let visible_rows = ((rect.height() / row_height).floor() as usize).max(1);
         let reveal = tab.reveal_caret;
         tab.reveal_caret = false;
         if reveal {
@@ -1009,6 +1274,10 @@ impl FerriteApp {
         } else {
             None
         };
+        // Rich Markdown projection keeps the caret line in raw form and hides
+        // markup on every other line, so the cache keys it by caret line.
+        let rich_caret = (self.config.markdown_rich && highlight_on && markdown_language)
+            .then(|| tab.editor.caret_line_col().0);
         // Collect the visible document lines for the viewport. Folded blocks
         // are skipped, so a collapsed subtree never expands into layouts.
         let wanted = rows_to_draw.saturating_add(4).min(MAX_LAYOUTS);
@@ -1032,6 +1301,7 @@ impl FerriteApp {
             tab_width,
             show_whitespace,
             &visible_lines,
+            rich_caret,
         );
 
         // Lay out visible lines. With soft wrap a single logical line may
@@ -1048,7 +1318,7 @@ impl FerriteApp {
             let job = build_line_job(&palette, display_line, &font_id, wrap_arg);
             let galley = ui.ctx().fonts(|fonts| fonts.layout_job(job));
             let height = galley.size().y.max(row_height);
-            if word_wrap && !layouts.is_empty() && y + height > rect.bottom() + row_height {
+            if !layouts.is_empty() && y + height > rect.bottom() + row_height {
                 break;
             }
             max_width = max_width.max(galley.size().x);
@@ -1089,8 +1359,20 @@ impl FerriteApp {
             let within = caret.saturating_sub(line_start);
             if let Some(line) = tab.highlight.line(caret_line) {
                 let disp = orig_to_display(line, within, tab_width);
-                let caret_x =
-                    crate::text::x_at_display_byte(&line.display, disp, space_w, &measure);
+                let caret_x = if line.rich.is_some() {
+                    layouts
+                        .iter()
+                        .find(|layout| layout.line == caret_line)
+                        .map(|layout| {
+                            let char_idx = bytes_to_chars(layout.galley.text(), disp);
+                            layout.galley.pos_from_ccursor(CCursor::new(char_idx)).min.x
+                        })
+                        .unwrap_or_else(|| {
+                            crate::text::x_at_display_byte(&line.display, disp, space_w, &measure)
+                        })
+                } else {
+                    crate::text::x_at_display_byte(&line.display, disp, space_w, &measure)
+                };
                 let view_width =
                     (rect.width() - gutter_width - TEXT_LEFT_PADDING * 2.0 - space_w).max(space_w);
                 let mut scroll_x = tab.scroll_x;
@@ -1116,10 +1398,65 @@ impl FerriteApp {
             }
         }
 
+        // Right-click caret placement follows Notepad++ / Scintilla: keep an
+        // existing selection when right-clicking inside it so Copy/Cut act on
+        // it, otherwise move the caret to the clicked position before the
+        // context menu opens. Clicking the gutter moves the caret to that line.
+        if hovered && !pointer_over_scrollbar && ui.input(|i| i.pointer.secondary_pressed()) {
+            if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+                ui.ctx().memory_mut(|m| m.request_focus(view_id));
+                crate::panels::open_editor_context_menu(ui.ctx(), pos);
+                if pos.x >= gutter_right {
+                    let keep_selection = if let Some(selection) = tab.column {
+                        column_point_at_pos(tab, &layouts, text_x, tab_width, pos).is_some_and(
+                            |point| {
+                                let bounds = selection.bounds();
+                                point.line >= bounds.line_start
+                                    && point.line <= bounds.line_end
+                                    && point.col >= bounds.col_start
+                                    && point.col <= bounds.col_end
+                            },
+                        )
+                    } else {
+                        offset_at_pos(tab, &layouts, text_x, tab_width, pos).is_some_and(|offset| {
+                            let selection = tab.editor.selection();
+                            offset >= selection.start() && offset <= selection.end()
+                        })
+                    };
+                    if !keep_selection {
+                        tab.column = None;
+                        let offset =
+                            offset_at_pos(tab, &layouts, text_x, tab_width, pos).or_else(|| {
+                                // Right-clicking below the last line moves the caret
+                                // to the end of that line, as Scintilla does.
+                                layouts.last().and_then(|last| {
+                                    tab.editor
+                                        .document()
+                                        .line_content_range(last.line)
+                                        .map(|range| range.end)
+                                        .ok()
+                                })
+                            });
+                        if let Some(offset) = offset {
+                            record_caret(tab.editor.set_caret(offset), "无法移动光标", &mut status);
+                        }
+                    }
+                } else if let Some(layout) = layout_at_y(&layouts, pos.y) {
+                    if let Ok(range) = tab.editor.document().line_content_range(layout.line) {
+                        record_caret(
+                            tab.editor.set_caret(range.start),
+                            "无法移动光标",
+                            &mut status,
+                        );
+                    }
+                }
+            }
+        }
+
         // Pointer selection: double-click word, click to place caret, drag to
         // extend, Alt+drag (or a drag in column mode) for rectangular blocks,
         // click the ribbon to toggle a bookmark, gutter to select lines.
-        if response.double_clicked() {
+        if response.double_clicked() && !pointer_over_scrollbar {
             tab.column = None;
             self.drag_column = None;
             if let Some(pos) = pointer {
@@ -1325,7 +1662,30 @@ impl FerriteApp {
                 );
             }
 
-            if show_indent_guides {
+            if let Some(rich) = &display_line.rich {
+                if rich.code_block {
+                    painter_text.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_x - 4.0, top),
+                            pos2(rect.right(), top + height),
+                        ),
+                        3.0,
+                        palette.code_bg,
+                    );
+                }
+                if rich.quote {
+                    painter_text.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_x - 7.0, top + 1.0),
+                            pos2(text_x - 4.0, (top + height - 1.0).max(top + 2.0)),
+                        ),
+                        1.0,
+                        palette.quote_bar,
+                    );
+                }
+            }
+
+            if show_indent_guides && display_line.rich.is_none() {
                 let indent = leading_indent_columns(&display_line.text, tab_width);
                 let levels = (indent / tab_width).min(MAX_GUIDES);
                 let guide_bottom = top + height.min(row_height) - 1.0;
@@ -1340,7 +1700,7 @@ impl FerriteApp {
                 }
             }
 
-            if let Some((open, close)) = bracket_pair {
+            if let Some((open, close)) = bracket_pair.filter(|_| display_line.rich.is_none()) {
                 for offset in [open, close] {
                     if offset >= line_start && offset < line_end {
                         let rel = offset - line_start;
@@ -1496,7 +1856,10 @@ impl FerriteApp {
                 }
             }
 
-            if show_whitespace && (!word_wrap || galley.rows.len() <= 1) {
+            if show_whitespace
+                && display_line.rich.is_none()
+                && (!word_wrap || galley.rows.len() <= 1)
+            {
                 let marker_x = text_x + galley.size().x + 3.0;
                 if marker_x < rect.right() {
                     painter_text.text(
@@ -1575,21 +1938,31 @@ impl FerriteApp {
                 let color = if line == caret_line {
                     palette.gutter_active
                 } else {
-                    palette.gutter_fg
+                    palette.line_number
                 };
+                // Centre the digits on the first row of this line so tall
+                // headings and wrapped lines keep the number beside their
+                // opening row, as Notepad++ centres numbers in their line.
+                let first_row = layout
+                    .galley
+                    .rows
+                    .first()
+                    .map_or(layout.height.min(row_height), |row| row.height());
                 painter_gutter.text(
-                    pos2(fold_left - 4.0, top),
-                    Align2::RIGHT_TOP,
+                    pos2(fold_left - 4.0, top + first_row * 0.5),
+                    Align2::RIGHT_CENTER,
                     number,
-                    font_id.clone(),
+                    number_font.clone(),
                     color,
                 );
             }
             if let Some(region) = tab.fold_region(line) {
-                let center = pos2(
-                    fold_left + FOLD_WIDTH * 0.5,
-                    top + layout.height.min(row_height) * 0.5,
-                );
+                let first_row = layout
+                    .galley
+                    .rows
+                    .first()
+                    .map_or(layout.height.min(row_height), |row| row.height());
+                let center = pos2(fold_left + FOLD_WIDTH * 0.5, top + first_row * 0.5);
                 let marker =
                     Rect::from_center_size(center, vec2(FOLD_MARKER_SIZE, FOLD_MARKER_SIZE));
                 let marker_hovered =
@@ -1599,6 +1972,9 @@ impl FerriteApp {
                 } else {
                     palette.gutter_bg
                 };
+                // The fold marker uses the quieter line-number tone so the
+                // gutter stays a uniform, refined grey; hover turns it blue.
+                let resting = palette.line_number;
                 painter_gutter.rect_filled(marker, 2.0, fill);
                 painter_gutter.rect_stroke(
                     marker,
@@ -1608,14 +1984,14 @@ impl FerriteApp {
                         if marker_hovered {
                             palette.accent
                         } else {
-                            palette.gutter_fg
+                            resting
                         },
                     ),
                 );
                 let sign = if marker_hovered {
                     palette.accent
                 } else {
-                    palette.gutter_fg
+                    resting
                 };
                 let stroke = Stroke::new(1.5_f32, sign);
                 painter_gutter.line_segment(
@@ -1642,7 +2018,7 @@ impl FerriteApp {
                             pos2(center.x, marker.bottom() + 1.0),
                             pos2(center.x, end_layout.top + row_height * 0.5),
                         ],
-                        Stroke::new(1.0_f32, palette.indent_guide),
+                        Stroke::new(1.0_f32, palette.separator),
                     );
                 }
             }
@@ -1674,9 +2050,28 @@ impl FerriteApp {
             Stroke::new(1.0_f32, palette.separator),
         );
 
+        // Vertical scrollbar, painted last so the thumb floats above the text.
+        if let Some(bar) = editor_scrollbar(tab, rect, visible_rows, line_count, word_wrap) {
+            let dragging = self.scrollbar_drag.is_some();
+            if dragging || scrollbar_hovered {
+                painter.rect_filled(bar.track, 4.0, palette.hover_bg);
+            }
+            let thumb_color = if dragging {
+                palette.accent
+            } else if scrollbar_hovered {
+                palette.line_number
+            } else {
+                palette.line_number.gamma_multiply(0.6)
+            };
+            painter.rect_filled(bar.thumb, SCROLLBAR_THUMB_WIDTH * 0.5, thumb_color);
+        }
+
         if let Some(message) = status {
             self.status_message = message;
         }
+
+        // Editor context menu, drawn after the mutable `tab` borrow ends.
+        self.show_editor_context_popup(ui.ctx());
     }
 }
 
@@ -1684,6 +2079,75 @@ impl FerriteApp {
 mod tests {
     use super::*;
     use ferrite_core::Editor;
+
+    #[test]
+    fn scrollbar_geometry_fills_track_when_content_fits() {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
+        let usable = 400.0 - SCROLLBAR_MARGIN * 2.0;
+        // Short documents still show a full-height thumb, with no travel.
+        for total in [20, 10, 1] {
+            let bar = scrollbar_geometry(viewport, 20, total, 0.0).expect("scrollbar");
+            assert!((bar.thumb.height() - usable).abs() < 1e-3);
+            assert!((bar.thumb.top() - SCROLLBAR_MARGIN).abs() < 1e-3);
+            assert_eq!(bar.max_offset_rows, 0.0);
+            assert_eq!(bar.travel(), 0.0);
+        }
+        // No room for the track at all.
+        assert!(scrollbar_geometry(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 4.0)),
+            1,
+            100,
+            0.0
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn scrollbar_geometry_scales_thumb_and_tracks_progress() {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0));
+        let usable = 400.0 - SCROLLBAR_MARGIN * 2.0;
+        let top = scrollbar_geometry(viewport, 20, 80, 0.0).expect("scrollbar");
+        let bottom = scrollbar_geometry(viewport, 20, 80, 60.0).expect("scrollbar");
+        // The track hugs the right edge and the thumb stays inside it.
+        assert_eq!(top.track.right(), viewport.right());
+        assert_eq!(top.track.left(), viewport.right() - SCROLLBAR_WIDTH);
+        assert!(top.track.contains(top.thumb.min));
+        assert!(top.track.contains(top.thumb.max));
+        // Thumb holds a quarter of the usable height: 20 of 80 rows.
+        assert!((top.thumb.height() - usable * 0.25).abs() < 1e-3);
+        assert!((top.thumb.top() - SCROLLBAR_MARGIN).abs() < 1e-3);
+        assert!((bottom.thumb.bottom() - (400.0 - SCROLLBAR_MARGIN)).abs() < 1e-3);
+        // Halfway through the scroll range centres the thumb.
+        let mid = scrollbar_geometry(viewport, 20, 80, 30.0).expect("scrollbar");
+        let expected_mid = SCROLLBAR_MARGIN + (usable - top.thumb.height()) * 0.5;
+        assert!((mid.thumb.top() - expected_mid).abs() < 1e-3);
+        assert!(top.thumb.top() < mid.thumb.top());
+        assert!(mid.thumb.top() < bottom.thumb.top());
+        // Overshooting progress clamps the thumb to the end of the track.
+        let over = scrollbar_geometry(viewport, 20, 80, 500.0).expect("scrollbar");
+        assert!((over.thumb.bottom() - bottom.thumb.bottom()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scrollbar_geometry_keeps_minimum_thumb_on_long_documents() {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0));
+        let bar = scrollbar_geometry(viewport, 10, 100_000, 0.0).expect("scrollbar");
+        assert!(bar.thumb.height() >= SCROLLBAR_MIN_THUMB - 1e-3);
+        assert!(bar.thumb.height() <= 100.0 - SCROLLBAR_MARGIN * 2.0);
+        // Travel stays positive so the thumb can still reach both ends.
+        assert!(bar.travel() > 0.0);
+    }
+
+    #[test]
+    fn scroll_top_row_follows_scroll_line_and_fraction() {
+        let mut tab = Tab::new(1, Editor::from_text("a\nb\nc\nd\ne\n"), "t", "plain");
+        assert_eq!(scroll_top_row(&tab, false, 5), 0.0);
+        tab.scroll_line = 2;
+        tab.scroll_frac = 0.5;
+        assert!((scroll_top_row(&tab, false, 5) - 2.5).abs() < 1e-4);
+        // Soft wrap snaps to whole lines, mirroring the scroll model.
+        assert_eq!(scroll_top_row(&tab, true, 5), 2.0);
+    }
 
     #[test]
     fn scroll_by_pixels_clamps_and_tracks_fraction() {
@@ -1724,6 +2188,7 @@ mod tests {
             truncated_at: 4,
             expanded: false,
             whitespace: false,
+            rich: None,
         };
         let job = build_line_job(&palette, &line, &FontId::monospace(14.0), None);
         assert_eq!(job.wrap.max_width, f32::INFINITY);
@@ -1761,6 +2226,7 @@ mod tests {
             truncated_at: 0,
             expanded: false,
             whitespace: false,
+            rich: None,
         };
         let job = build_line_job(&palette, &empty, &FontId::monospace(14.0), None);
         assert_eq!(job.sections.len(), 1);
@@ -1800,6 +2266,7 @@ mod tests {
                 truncated_at: 200,
                 expanded: false,
                 whitespace: false,
+                rich: None,
             };
             let job = build_line_job(&palette, &line, &FontId::monospace(14.0), Some(80.0));
             let galley = ctx.fonts(|fonts| fonts.layout_job(job));
@@ -1860,6 +2327,34 @@ mod tests {
         let selection = wrapped.editor.selection();
         assert_eq!((selection.start(), selection.end()), (1, 3));
         assert!(status.is_none());
+    }
+
+    #[test]
+    fn rich_line_job_scales_headings_and_styles_code() {
+        let palette = Palette::for_mode(crate::theme::ThemeMode::Dark);
+        let base = FontId::monospace(14.0);
+        let heading = crate::markdown::build_rich_line("# Title", false, false, 4);
+        let job = build_line_job(&palette, &heading, &base, None);
+        let text: String = job
+            .sections
+            .iter()
+            .filter_map(|section| job.text.get(section.byte_range.clone()))
+            .collect();
+        assert_eq!(text, "Title");
+        assert!(job.sections[0].format.font_id.size > 14.0);
+        assert_eq!(
+            job.sections[0].format.color,
+            palette.token_color(TokenKind::Heading)
+        );
+
+        let code = crate::markdown::build_rich_line("run `x` now", false, false, 4);
+        let job = build_line_job(&palette, &code, &base, None);
+        let code_section = job
+            .sections
+            .iter()
+            .find(|section| job.text.get(section.byte_range.clone()) == Some("x"))
+            .expect("code section");
+        assert_eq!(code_section.format.background, palette.code_bg);
     }
 
     #[test]

@@ -29,3 +29,4 @@ rfd.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+webbrowser = "1.2"

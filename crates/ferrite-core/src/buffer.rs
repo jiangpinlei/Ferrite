@@ -150,6 +150,19 @@ impl PieceTable {
         self.origin.is_mapped()
     }
 
+    /// Copies a file-mapped origin into memory and releases the mapping.
+    ///
+    /// Windows refuses to replace a file that still has an active section
+    /// mapping, so saving atomically through a temporary file requires the
+    /// mapping to be dropped first. Piece offsets stay valid because the
+    /// original byte sequence is unchanged.
+    pub(crate) fn detach_from_file(&mut self) {
+        if let Origin::Mapped(file) = &self.origin {
+            let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(file.bytes());
+            self.origin = Origin::Memory(bytes);
+        }
+    }
+
     /// Returns the full original bytes if the document is one contiguous slice.
     pub(crate) fn as_contiguous(&self) -> Option<&[u8]> {
         if self.pieces.is_empty() {

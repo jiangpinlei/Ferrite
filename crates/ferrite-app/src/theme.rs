@@ -74,8 +74,11 @@ pub(crate) struct Palette {
     pub(crate) sidebar_bg: Color32,
     /// Line-number gutter background.
     pub(crate) gutter_bg: Color32,
-    /// Line-number gutter text.
+    /// Muted foreground used by chrome icons and dimmed Markdown markers.
     pub(crate) gutter_fg: Color32,
+    /// Resting line-number text in the gutter, independent of the accent-like
+    /// `gutter_fg` used elsewhere.
+    pub(crate) line_number: Color32,
     /// Line number of the caret line.
     pub(crate) gutter_active: Color32,
     /// Highlight behind the caret line.
@@ -88,6 +91,8 @@ pub(crate) struct Palette {
     pub(crate) separator: Color32,
     /// Strong accent used for active tab markers, focus and selections.
     pub(crate) accent: Color32,
+    /// Folder glyph color in the explorer trees.
+    pub(crate) folder: Color32,
     /// Resting background of buttons and inputs.
     pub(crate) widget_bg: Color32,
     /// Hovered background of buttons.
@@ -100,6 +105,8 @@ pub(crate) struct Palette {
     pub(crate) tab_inactive: Color32,
     /// Hovered tab background.
     pub(crate) tab_hover: Color32,
+    /// Divider drawn between adjacent tabs.
+    pub(crate) tab_separator: Color32,
     /// Active tab text.
     pub(crate) tab_fg: Color32,
     /// Inactive tab text.
@@ -120,6 +127,10 @@ pub(crate) struct Palette {
     pub(crate) bookmark: Color32,
     /// Error text color.
     pub(crate) error: Color32,
+    /// Background behind inline code and fenced code blocks.
+    pub(crate) code_bg: Color32,
+    /// Vertical bar marking blockquote lines.
+    pub(crate) quote_bar: Color32,
 }
 
 impl Palette {
@@ -133,20 +144,24 @@ impl Palette {
                 chrome_bg: rgb(24, 24, 24),
                 toolbar_bg: rgb(24, 24, 24),
                 sidebar_bg: rgb(24, 24, 24),
-                gutter_bg: rgb(31, 31, 31),
+                // Notepad++ DarkModeDefault: darker margin, neutral grey digits.
+                gutter_bg: rgb(24, 24, 24),
                 gutter_fg: rgb(110, 118, 129),
+                line_number: rgb(138, 138, 138),
                 gutter_active: rgb(225, 228, 232),
                 current_line: rgb(42, 45, 46),
                 selection: rgb(38, 79, 120),
                 caret: rgb(220, 220, 220),
                 separator: rgb(56, 56, 58),
                 accent: rgb(0, 122, 204),
+                folder: rgb(226, 184, 86),
                 widget_bg: rgb(45, 45, 45),
                 hover_bg: rgb(52, 52, 56),
                 pressed_bg: rgb(66, 66, 72),
                 tab_active: rgb(31, 31, 31),
-                tab_inactive: rgb(24, 24, 24),
+                tab_inactive: rgb(28, 28, 29),
                 tab_hover: rgb(36, 36, 38),
+                tab_separator: rgb(60, 60, 64),
                 tab_fg: rgb(228, 228, 228),
                 tab_inactive_fg: rgb(150, 150, 155),
                 dirty: rgb(232, 164, 64),
@@ -157,6 +172,8 @@ impl Palette {
                 indent_guide: rgb(56, 56, 56),
                 bookmark: rgb(80, 160, 240),
                 error: rgb(240, 90, 90),
+                code_bg: rgb(40, 43, 48),
+                quote_bar: rgb(72, 94, 116),
             },
             ThemeMode::Light => Self {
                 mode,
@@ -165,20 +182,25 @@ impl Palette {
                 chrome_bg: rgb(243, 243, 243),
                 toolbar_bg: rgb(243, 243, 243),
                 sidebar_bg: rgb(247, 247, 247),
-                gutter_bg: rgb(255, 255, 255),
+                // Notepad++ default theme: line-number margin #E4E4E4 with
+                // #808080 digits.
+                gutter_bg: rgb(228, 228, 228),
                 gutter_fg: rgb(160, 160, 160),
+                line_number: rgb(128, 128, 128),
                 gutter_active: rgb(31, 31, 31),
                 current_line: rgb(237, 244, 250),
                 selection: rgb(173, 214, 255),
                 caret: rgb(31, 31, 31),
                 separator: rgb(212, 212, 212),
                 accent: rgb(0, 103, 184),
+                folder: rgb(222, 162, 44),
                 widget_bg: rgb(236, 236, 236),
                 hover_bg: rgb(226, 226, 226),
                 pressed_bg: rgb(212, 212, 212),
                 tab_active: rgb(255, 255, 255),
-                tab_inactive: rgb(243, 243, 243),
-                tab_hover: rgb(233, 233, 233),
+                tab_inactive: rgb(238, 238, 238),
+                tab_hover: rgb(230, 230, 230),
+                tab_separator: rgb(204, 204, 208),
                 tab_fg: rgb(31, 31, 31),
                 tab_inactive_fg: rgb(100, 100, 100),
                 dirty: rgb(196, 106, 0),
@@ -189,6 +211,8 @@ impl Palette {
                 indent_guide: rgb(224, 224, 224),
                 bookmark: rgb(0, 103, 184),
                 error: rgb(196, 43, 28),
+                code_bg: rgb(240, 242, 245),
+                quote_bar: rgb(178, 194, 210),
             },
         }
     }
@@ -398,8 +422,14 @@ mod tests {
             let palette = Palette::for_mode(mode);
             assert_ne!(palette.bg, palette.fg);
             assert_ne!(palette.tab_active, palette.tab_inactive);
+            assert_ne!(palette.tab_separator, palette.chrome_bg);
+            assert_ne!(palette.tab_separator, palette.tab_inactive);
             assert_ne!(palette.selection, palette.bg);
             assert_ne!(palette.accent, palette.bg);
+            // The gutter reads as its own quiet margin, like Notepad++.
+            assert_ne!(palette.gutter_bg, palette.bg);
+            assert_ne!(palette.line_number, palette.gutter_bg);
+            assert_ne!(palette.gutter_active, palette.line_number);
         }
     }
 

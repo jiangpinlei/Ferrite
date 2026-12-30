@@ -42,6 +42,16 @@ impl LexerState {
     pub fn is_initial(&self) -> bool {
         self.block_depth == 0 && self.triple_quote.is_none() && !self.markdown_fence
     }
+
+    /// Returns `true` while inside a fenced Markdown code block.
+    ///
+    /// A renderer can use this to style the lines between a ```` ``` ```` /
+    /// `~~~` opener and its matching closer as a code block without parsing
+    /// the document from the top.
+    #[must_use]
+    pub fn in_markdown_fence(&self) -> bool {
+        self.markdown_fence
+    }
 }
 
 /// Tokenizes one line and advances `state` to the state for the next line.

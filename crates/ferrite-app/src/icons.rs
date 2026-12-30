@@ -45,6 +45,8 @@ pub(crate) enum Icon {
     Whitespace,
     /// Sidebar toggle.
     Sidebar,
+    /// Collapse the workspace sidebar.
+    CollapseSidebar,
     /// Theme switch.
     Theme,
     /// Preferences.
@@ -55,6 +57,8 @@ pub(crate) enum Icon {
     Bookmark,
     /// Fullscreen.
     Fullscreen,
+    /// Run the current file.
+    Play,
     /// Refresh.
     Refresh,
     /// New file in the workspace tree.
@@ -139,10 +143,18 @@ pub(crate) enum Icon {
     FontSize,
     /// Recently opened files (clock).
     Recent,
+    /// Explorer search.
+    Search,
+    /// Hierarchical tree view.
+    TreeView,
+    /// Flat list view.
+    ListView,
     /// Plugin (power plug).
     Plugin,
     /// Keyboard shortcuts.
     Keyboard,
+    /// SSH remote explorer (server).
+    Remote,
     /// About / information.
     Info,
 }
@@ -272,6 +284,18 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
                 ],
                 stroke,
             );
+        }
+        Icon::Remote => {
+            closed(
+                painter,
+                rect,
+                &[(4.0, 5.0), (20.0, 5.0), (20.0, 19.0), (4.0, 19.0)],
+                stroke,
+            );
+            segment(painter, rect, (4.0, 10.0), (20.0, 10.0), stroke);
+            dot(painter, rect, 8.0, 7.5, 1.1, color);
+            dot(painter, rect, 12.0, 7.5, 1.1, color);
+            segment(painter, rect, (12.0, 10.0), (12.0, 19.0), stroke);
         }
         Icon::Save => floppy(painter, rect, 0.0, 0.0, stroke),
         Icon::SaveAll => {
@@ -411,6 +435,16 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
             segment(painter, rect, (5.5, 8.0), (7.0, 8.0), stroke);
             segment(painter, rect, (5.5, 11.0), (7.0, 11.0), stroke);
         }
+        Icon::CollapseSidebar => {
+            frame(painter, rect, (3.0, 4.0), (21.0, 20.0), stroke);
+            segment(painter, rect, (9.0, 4.0), (9.0, 20.0), stroke);
+            polyline(
+                painter,
+                rect,
+                &[(17.0, 9.0), (14.0, 12.0), (17.0, 15.0)],
+                stroke,
+            );
+        }
         Icon::Theme => {
             circle(painter, rect, 12.0, 12.0, 4.5, stroke);
             for (dx, dy) in [
@@ -494,6 +528,14 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
                 &[(9.0, 20.0), (4.0, 20.0), (4.0, 15.0)],
                 stroke,
             );
+        }
+        Icon::Play => {
+            let points = vec![
+                point(rect, 7.5, 4.8),
+                point(rect, 19.0, 12.0),
+                point(rect, 7.5, 19.2),
+            ];
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
         }
         Icon::Refresh => {
             let mut points = Vec::with_capacity(10);
@@ -749,28 +791,27 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
             polyline(
                 painter,
                 rect,
-                &[(5.0, 5.5), (12.0, 10.5), (19.0, 5.5)],
+                &[(5.5, 11.0), (12.0, 4.5), (18.5, 11.0)],
                 stroke,
             );
             polyline(
                 painter,
                 rect,
-                &[(5.0, 12.5), (12.0, 17.5), (19.0, 12.5)],
+                &[(5.5, 19.0), (12.0, 12.5), (18.5, 19.0)],
                 stroke,
             );
-            segment(painter, rect, (5.0, 20.5), (19.0, 20.5), stroke);
         }
         Icon::UnfoldAll => {
             polyline(
                 painter,
                 rect,
-                &[(4.5, 6.0), (10.0, 12.0), (4.5, 18.0)],
+                &[(5.5, 5.0), (12.0, 11.5), (18.5, 5.0)],
                 stroke,
             );
             polyline(
                 painter,
                 rect,
-                &[(12.5, 6.0), (18.0, 12.0), (12.5, 18.0)],
+                &[(5.5, 13.0), (12.0, 19.5), (18.5, 13.0)],
                 stroke,
             );
         }
@@ -939,9 +980,37 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
             );
         }
         Icon::Recent => {
-            circle(painter, rect, 12.0, 12.0, 7.6, stroke);
-            segment(painter, rect, (12.0, 7.4), (12.0, 12.2), stroke);
-            segment(painter, rect, (12.0, 12.2), (15.8, 14.4), stroke);
+            polyline(painter, rect, &[(3.5, 8.0), (3.5, 5.0), (8.5, 5.0)], stroke);
+            circle(painter, rect, 12.5, 12.5, 7.0, stroke);
+            segment(painter, rect, (12.5, 8.0), (12.5, 12.5), stroke);
+            segment(painter, rect, (12.5, 12.5), (16.0, 14.5), stroke);
+        }
+        Icon::Search => {
+            circle(painter, rect, 10.0, 10.0, 5.7, stroke);
+            segment(painter, rect, (14.3, 14.3), (20.0, 20.0), stroke);
+        }
+        Icon::TreeView => {
+            segment(painter, rect, (20.5, 6.0), (8.0, 6.0), stroke);
+            segment(painter, rect, (20.5, 12.0), (13.0, 12.0), stroke);
+            segment(painter, rect, (20.5, 18.0), (8.0, 18.0), stroke);
+            polyline(
+                painter,
+                rect,
+                &[(3.5, 6.0), (3.5, 11.0), (4.8, 12.0), (8.0, 12.0)],
+                stroke,
+            );
+            polyline(
+                painter,
+                rect,
+                &[(3.5, 10.5), (3.5, 17.0), (4.8, 18.0), (8.0, 18.0)],
+                stroke,
+            );
+        }
+        Icon::ListView => {
+            for y in [5.0, 12.0, 19.0] {
+                dot(painter, rect, 4.0, y, 0.9, color);
+                segment(painter, rect, (8.0, y), (20.0, y), stroke);
+            }
         }
         Icon::Plugin => {
             segment(painter, rect, (9.0, 3.6), (9.0, 7.6), stroke);
@@ -1029,6 +1098,7 @@ pub(crate) fn paint_icon_tinted(
         Icon::Command => tinted_command(painter, rect),
         Icon::Bookmark => tinted_bookmark(painter, rect, bg),
         Icon::Fullscreen => tinted_fullscreen(painter, rect),
+        Icon::Play => tinted_play(painter, rect),
         Icon::Refresh => tinted_refresh(painter, rect),
         Icon::File => tinted_file(painter, rect),
         Icon::ColumnMode => tinted_column(painter, rect, base),
@@ -1073,8 +1143,13 @@ pub(crate) fn paint_icon_tinted(
         | Icon::Toolbar
         | Icon::FontSize
         | Icon::Recent
+        | Icon::CollapseSidebar
+        | Icon::Search
+        | Icon::TreeView
+        | Icon::ListView
         | Icon::Plugin
         | Icon::Keyboard
+        | Icon::Remote
         | Icon::Info => paint_icon(painter, rect, icon, base),
     }
 }
@@ -1094,6 +1169,15 @@ mod t {
     pub(super) const RED: Color32 = Color32::from_rgb(229, 83, 75);
     pub(super) const STEEL: Color32 = Color32::from_rgb(134, 144, 158);
     pub(super) const WHITE: Color32 = Color32::from_rgb(250, 250, 252);
+}
+
+fn tinted_play(painter: &Painter, rect: Rect) {
+    let points = vec![
+        point(rect, 7.2, 4.6),
+        point(rect, 19.4, 12.0),
+        point(rect, 7.2, 19.4),
+    ];
+    painter.add(Shape::convex_polygon(points, t::GREEN, Stroke::NONE));
 }
 
 fn tint_rect(rect: Rect, min: (f32, f32), max: (f32, f32)) -> Rect {
@@ -1561,6 +1645,7 @@ mod tests {
                     Icon::Wrap,
                     Icon::Whitespace,
                     Icon::Sidebar,
+                    Icon::CollapseSidebar,
                     Icon::Theme,
                     Icon::Settings,
                     Icon::Command,
@@ -1608,6 +1693,9 @@ mod tests {
                     Icon::Toolbar,
                     Icon::FontSize,
                     Icon::Recent,
+                    Icon::Search,
+                    Icon::TreeView,
+                    Icon::ListView,
                     Icon::Plugin,
                     Icon::Keyboard,
                     Icon::Info,

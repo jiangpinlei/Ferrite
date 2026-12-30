@@ -11,12 +11,21 @@ mod app;
 mod column;
 mod commands;
 mod error;
+mod explorer_ops;
+mod explorer_panel;
+mod explorer_search;
+mod file_ops;
 mod find_files;
 mod folding;
 mod fonts;
 mod icon;
 mod icons;
+mod markdown;
 mod panels;
+mod remote;
+mod remote_ops;
+mod remote_panel;
+mod runner;
 mod tabs;
 mod text;
 mod theme;
@@ -29,6 +38,7 @@ use eframe::egui;
 
 pub use app::FerriteApp;
 pub use error::AppError;
+pub use remote::{ASKPASS_ENV, ASKPASS_FILE_ENV};
 
 /// Starts the desktop application, opening `initial_files` on startup.
 ///

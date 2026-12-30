@@ -186,6 +186,12 @@ impl Editor {
         &self.document
     }
 
+    /// Returns mutable access to the underlying document for metadata updates
+    /// such as reflecting a renamed or moved file path.
+    pub fn document_mut(&mut self) -> &mut Document {
+        &mut self.document
+    }
+
     /// Returns the current selection.
     #[must_use]
     pub fn selection(&self) -> Selection {
@@ -202,6 +208,14 @@ impl Editor {
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Overrides the unsaved-changes flag.
+    ///
+    /// Used when restoring a session snapshot so buffers that had unsaved
+    /// edits when the application closed come back marked as modified.
+    pub fn set_dirty(&mut self, dirty: bool) {
+        self.dirty = dirty;
     }
 
     /// Overrides the line ending used for newly inserted line breaks.

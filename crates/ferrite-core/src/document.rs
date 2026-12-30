@@ -250,6 +250,14 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// Replaces the file path associated with this document.
+    ///
+    /// Used after the backing file is renamed or moved so later saves write to
+    /// the new location.
+    pub fn set_path(&mut self, path: impl Into<PathBuf>) {
+        self.path = Some(path.into());
+    }
+
     /// Returns the file name portion of the path, if available.
     #[must_use]
     pub fn file_name(&self) -> Option<&str> {
@@ -525,6 +533,11 @@ impl Document {
     /// [`FerriteError::Io`] for filesystem failures.
     pub fn save(&mut self) -> Result<()> {
         let path = self.path.clone().ok_or(FerriteError::MissingPath)?;
+        // The document may still be backed by a memory map of `path`. Windows
+        // does not allow renaming a temporary file over a mapped file, so copy
+        // the original bytes into memory and release the mapping before the
+        // atomic replace.
+        self.buffer.detach_from_file();
         self.save_to_target(&path)?;
         Ok(())
     }

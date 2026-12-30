@@ -4,17 +4,19 @@ use std::ops::Range;
 use std::path::Path;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Modifiers, Rect,
-    RichText, Sense, Stroke, TextEdit,
+    self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Modifiers, Pos2,
+    Rect, RichText, Sense, Stroke, TextEdit,
 };
 use ferrite_core::{Encoding, LineEnding};
 
-use crate::app::{FerriteApp, FindTab, PrefTab, SearchHit, SearchMode};
+use crate::app::{
+    ConfirmDialog, EntryDialogKind, EntryTarget, FerriteApp, FindTab, PrefTab, SearchHit,
+    SearchMode,
+};
 use crate::commands;
 use crate::find_files::make_preview;
 use crate::icons::{paint_check_mark, paint_icon, paint_icon_tinted, Icon};
 use crate::theme::{panel_frame, Palette};
-use crate::workspace::WorkspaceEntry;
 
 /// Shortcut reference shown in the help window.
 const SHORTCUTS: &[(&str, &str)] = &[
@@ -22,6 +24,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("另存为 / 全部保存", "Ctrl+Shift+S / 文件菜单"),
     ("关闭标签页", "Ctrl+W"),
     ("重新加载", "Ctrl+R"),
+    ("运行当前文件（HTML 浏览器 / 脚本工作控制台）", "F5"),
     ("撤销 / 重做", "Ctrl+Z / Ctrl+Y 或 Ctrl+Shift+Z"),
     ("剪切 / 复制 / 粘贴", "Ctrl+X / Ctrl+C / Ctrl+V"),
     ("全选", "Ctrl+A"),
@@ -96,6 +99,12 @@ const TOOLBAR: &[(Icon, &str, &str, ToolbarState)] = &[
         Icon::SaveAll,
         "file.save_all",
         "全部保存",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Play,
+        "file.run",
+        "运行当前文件 (F5；HTML 打开浏览器，脚本在工作控制台运行)",
         ToolbarState::Plain,
     ),
     (Icon::Cut, "edit.cut", "剪切 (Ctrl+X)", ToolbarState::Plain),
@@ -252,6 +261,7 @@ struct StatusActions {
     toggle_word_wrap: bool,
     toggle_whitespace: bool,
     toggle_column_mode: bool,
+    toggle_markdown_rich: bool,
 }
 
 /// Font size used across the compact status bar and flat chips.
@@ -286,6 +296,27 @@ const MENU_TRAILING_GAP: f32 = 12.0;
 
 /// Horizontal padding after the trailing shortcut.
 const MENU_ROW_RIGHT_PAD: f32 = 8.0;
+
+/// Total width of the custom editor context menu, frame padding included.
+const EDITOR_MENU_WIDTH: f32 = 236.0;
+
+/// Total width of an editor context submenu, frame padding included.
+const EDITOR_SUBMENU_WIDTH: f32 = 224.0;
+
+/// Horizontal frame padding around popup menu rows (left + right).
+const MENU_FRAME_PAD_X: f32 = 8.0;
+
+/// Vertical frame padding around popup menu rows (top + bottom).
+const MENU_FRAME_PAD_Y: f32 = 8.0;
+
+/// Height reserved for a separator inside a popup menu.
+const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
+
+/// Delay before switching or closing a submenu while hovering elsewhere.
+const SUBMENU_SWITCH_DELAY: f64 = 0.15;
+
+/// Seconds a submenu stays open after the pointer leaves both menus.
+const SUBMENU_CLOSE_DELAY: f64 = 0.25;
 
 /// Maximum number of matches kept in a find result list.
 const MAX_LISTED_HITS: usize = 2000;
@@ -392,7 +423,9 @@ impl FerriteApp {
             menu_command(ui, self, "file.new");
             menu_command(ui, self, "file.open");
             menu_command(ui, self, "file.open_folder");
+            menu_command(ui, self, "file.open_ssh");
             menu_command(ui, self, "file.reload");
+            menu_command(ui, self, "file.run");
             ui.separator();
             menu_command(ui, self, "file.save");
             menu_command(ui, self, "file.save_as");
@@ -401,8 +434,11 @@ impl FerriteApp {
             recent_submenu(ui, self);
             ui.separator();
             menu_command(ui, self, "file.close_tab");
+            menu_command(ui, self, "file.close_left");
+            menu_command(ui, self, "file.close_right");
             menu_command(ui, self, "file.close_others");
             menu_command(ui, self, "file.close_all");
+            menu_command(ui, self, "file.open_containing_folder");
             ui.separator();
             menu_command(ui, self, "file.exit");
         });
@@ -505,13 +541,19 @@ impl FerriteApp {
                 "view.toggle_indent_guides",
                 self.config.show_indent_guides,
             );
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_markdown_rich",
+                self.config.markdown_rich,
+            );
             ui.separator();
             menu_toggle(ui, self, "view.toggle_toolbar", self.config.show_toolbar);
             menu_toggle(
                 ui,
                 self,
                 "view.toggle_workspace",
-                self.config.show_workspace,
+                self.config.show_workspace || self.config.show_remote_explorer,
             );
             ui.separator();
             menu_command(ui, self, "view.zoom_in");
@@ -650,7 +692,7 @@ impl FerriteApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
                             for (index, &(icon, id, tooltip, state)) in TOOLBAR.iter().enumerate() {
-                                if matches!(index, 5 | 8 | 10 | 12 | 14 | 16 | 20 | 22) {
+                                if matches!(index, 6 | 9 | 11 | 13 | 15 | 17 | 21 | 23) {
                                     toolbar_separator(ui, &palette);
                                 }
                                 let selected = self.toolbar_selected(state);
@@ -671,37 +713,158 @@ impl FerriteApp {
     // Tab bar
     // ------------------------------------------------------------------
 
-    /// Draws the custom tab strip with dirty markers and close buttons.
+    /// Draws the custom tab strip with dirty markers, close buttons and a
+    /// per-tab context menu.
     pub(crate) fn show_tab_bar(&mut self, ctx: &egui::Context) {
         let fill = self.palette.chrome_bg;
         let palette = self.palette;
         let mut activate: Option<usize> = None;
         let mut close: Option<usize> = None;
+        let mut context_action: Option<TabMenuAction> = None;
         let mut create = false;
         egui::TopBottomPanel::top("ferrite_tab_bar")
             .frame(panel_frame(fill, 6.0, 0.0))
             .show(ctx, |ui| {
+                let panel_width = ui.available_width();
+                // Shrink tabs evenly when many files are open so every tab
+                // stays visible without an intrusive horizontal scrollbar.
+                let count = self.tabs.len().max(1) as f32;
+                // Leave room for the "+" button and 3px gaps between tabs.
+                let budget = panel_width - 29.0 - 3.0 * (count - 1.0);
+                let max_tab_width = (budget / count).clamp(64.0, 260.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("ferrite_tab_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
                             for (index, tab) in self.tabs.iter().enumerate() {
                                 let active = index == self.active;
                                 let hover_text = tab
-                                    .editor
-                                    .document()
-                                    .path()
-                                    .map(|path| path.display().to_string())
+                                    .remote
+                                    .as_ref()
+                                    .map(|target| target.label())
+                                    .or_else(|| {
+                                        tab.editor
+                                            .document()
+                                            .path()
+                                            .map(|path| path.display().to_string())
+                                    })
                                     .unwrap_or_else(|| tab.display_name.clone());
-                                let (response, close_rect) = draw_tab(
-                                    ui,
-                                    &palette,
-                                    &tab.display_name,
-                                    tab.editor.is_dirty(),
-                                    active,
-                                );
+                                let (response, close_rect) =
+                                    draw_tab(ui, &palette, tab, active, index > 0, max_tab_width);
                                 let response = response.on_hover_text(hover_text);
+                                response.context_menu(|ui| {
+                                    let max_height =
+                                        (ui.ctx().screen_rect().height() - 80.0).max(220.0);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(max_height)
+                                        .auto_shrink([true, true])
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            let has_path = tab.editor.document().path().is_some();
+                                            let mut menu = ContextMenuBuilder::new(
+                                                ui,
+                                                &palette,
+                                                &mut context_action,
+                                            );
+                                            menu.row(
+                                                Icon::Save,
+                                                "保存",
+                                                Some("Ctrl+S"),
+                                                true,
+                                                TabMenuAction::Save(index),
+                                            );
+                                            menu.row(
+                                                Icon::Save,
+                                                "另存为…",
+                                                Some("Ctrl+Shift+S"),
+                                                true,
+                                                TabMenuAction::SaveAs(index),
+                                            );
+                                            menu.row(
+                                                Icon::Refresh,
+                                                "从磁盘重新加载",
+                                                Some("Ctrl+R"),
+                                                has_path,
+                                                TabMenuAction::Reload(index),
+                                            );
+                                            menu.ui.separator();
+                                            menu.row(
+                                                Icon::Close,
+                                                "关闭标签页",
+                                                Some("Ctrl+W"),
+                                                true,
+                                                TabMenuAction::Close(index),
+                                            );
+                                            menu.row(
+                                                Icon::ChevronLeft,
+                                                "关闭左侧标签页",
+                                                None,
+                                                index > 0,
+                                                TabMenuAction::CloseLeft(index),
+                                            );
+                                            menu.row(
+                                                Icon::ChevronRight,
+                                                "关闭右侧标签页",
+                                                None,
+                                                index + 1 < self.tabs.len(),
+                                                TabMenuAction::CloseRight(index),
+                                            );
+                                            menu.row(
+                                                Icon::Close,
+                                                "关闭其他标签页",
+                                                None,
+                                                self.tabs.len() > 1,
+                                                TabMenuAction::CloseOthers(index),
+                                            );
+                                            menu.row(
+                                                Icon::Close,
+                                                "关闭未修改的标签页",
+                                                None,
+                                                self.tabs
+                                                    .iter()
+                                                    .any(|item| !item.editor.is_dirty()),
+                                                TabMenuAction::CloseUnchanged,
+                                            );
+                                            menu.row(
+                                                Icon::Close,
+                                                "关闭全部标签页",
+                                                None,
+                                                true,
+                                                TabMenuAction::CloseAll,
+                                            );
+                                            menu.ui.separator();
+                                            menu.row(
+                                                Icon::Folder,
+                                                "打开文件所在文件夹",
+                                                None,
+                                                has_path,
+                                                TabMenuAction::OpenFolder(index),
+                                            );
+                                            menu.row(
+                                                Icon::Copy,
+                                                "复制完整路径",
+                                                None,
+                                                has_path,
+                                                TabMenuAction::CopyPath(index),
+                                            );
+                                            menu.row(
+                                                Icon::Copy,
+                                                "复制文件名",
+                                                None,
+                                                has_path,
+                                                TabMenuAction::CopyFilename(index),
+                                            );
+                                            menu.row(
+                                                Icon::Copy,
+                                                "复制所在目录路径",
+                                                None,
+                                                has_path,
+                                                TabMenuAction::CopyDirectory(index),
+                                            );
+                                        });
+                                });
                                 if response.middle_clicked() {
                                     close = Some(index);
                                 } else if response.clicked() {
@@ -742,11 +905,294 @@ impl FerriteApp {
                 self.note_tab_switch();
             }
         }
+        if let Some(action) = context_action {
+            self.apply_tab_menu_action(action);
+        }
         if let Some(index) = close {
             self.request_close_tab_at(index);
         }
         if create {
             self.new_tab();
+        }
+    }
+
+    /// Draws the Notepad++-inspired editor context menu as a foreground area
+    /// so it can flip above the pointer and host uniform submenus without being
+    /// clipped by short viewports.
+    pub(crate) fn show_editor_context_popup(&mut self, ctx: &egui::Context) {
+        let mut state = ctx
+            .data(|data| data.get_temp::<EditorPopupState>(editor_popup_id()))
+            .unwrap_or_default();
+        if !state.open {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let screen = ctx.screen_rect();
+        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+        let outside_click = primary_pressed
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                !state.rect.is_some_and(|rect| rect.contains(pos))
+                    && !state.submenu_rect.is_some_and(|rect| rect.contains(pos))
+            });
+        if escape_pressed || outside_click {
+            state.open = false;
+            state.submenu = None;
+            ctx.data_mut(|data| data.insert_temp(editor_popup_id(), state));
+            return;
+        }
+        if state.submenu.is_some() && now - state.hovered_at > SUBMENU_CLOSE_DELAY {
+            state.submenu = None;
+        }
+
+        let rows = self.editor_popup_rows();
+        let width = EDITOR_MENU_WIDTH;
+        let estimated_height = menu_popup_height(&rows);
+        let origin = pos2(
+            state
+                .anchor
+                .x
+                .min(screen.right() - width - 8.0)
+                .max(screen.left() + 8.0),
+            if state.anchor.y + estimated_height > screen.bottom() - 8.0 {
+                (screen.bottom() - estimated_height - 8.0).max(screen.top() + 8.0)
+            } else {
+                state.anchor.y.max(screen.top() + 8.0)
+            },
+        );
+        let palette = self.palette;
+        let mut popup_ctx = EditorPopupCtx {
+            submenu: state.submenu,
+            submenu_anchor: state.submenu_anchor,
+            hovered_at: state.hovered_at,
+            chosen: None,
+        };
+        let area = egui::Area::new(editor_popup_id().with("area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .show(ctx, |ui| {
+                // Swallow clicks on the popup background without advancing the
+                // layout cursor (unlike `allocate_rect`).
+                ui.interact(
+                    Rect::from_min_size(origin, vec2(width, estimated_height)),
+                    ui.id().with("background"),
+                    Sense::click(),
+                );
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    menu_popup_rows(ui, width, |ui| {
+                        for row in &rows {
+                            if row.separator_before {
+                                ui.separator();
+                            }
+                            let response = editor_popup_row(ui, &palette, *row, &mut popup_ctx);
+                            if let Some(id) = row.submenu {
+                                if response.hovered()
+                                    && (popup_ctx.submenu == Some(id)
+                                        || now - popup_ctx.hovered_at > SUBMENU_SWITCH_DELAY)
+                                {
+                                    popup_ctx.submenu = Some(id);
+                                    popup_ctx.submenu_anchor = Some(response.rect);
+                                    popup_ctx.hovered_at = now;
+                                }
+                            } else if response.hovered()
+                                && popup_ctx.submenu.is_some()
+                                && now - popup_ctx.hovered_at > SUBMENU_SWITCH_DELAY
+                            {
+                                popup_ctx.submenu = None;
+                            }
+                        }
+                    });
+                });
+            });
+        let submenu_rect = if let (Some(id), Some(anchor_rect)) =
+            (popup_ctx.submenu, popup_ctx.submenu_anchor)
+        {
+            let rows = self.editor_submenu_rows(id);
+            let height = menu_popup_height(&rows);
+            let x = if area.response.rect.right() + EDITOR_SUBMENU_WIDTH + 4.0 <= screen.right() {
+                area.response.rect.right()
+            } else {
+                area.response.rect.left() - EDITOR_SUBMENU_WIDTH
+            };
+            let y = anchor_rect
+                .top()
+                .min(screen.bottom() - height - 4.0)
+                .max(screen.top() + 4.0);
+            Some(draw_editor_submenu(
+                ctx,
+                &palette,
+                pos2(x, y),
+                &rows,
+                &mut popup_ctx,
+            ))
+        } else {
+            None
+        };
+        state.open = popup_ctx.chosen.is_none();
+        state.submenu = popup_ctx.submenu;
+        state.submenu_anchor = popup_ctx.submenu_anchor;
+        state.hovered_at = popup_ctx.hovered_at;
+        state.rect = Some(area.response.rect);
+        state.submenu_rect = submenu_rect;
+        if let Some(rect) = submenu_rect {
+            if ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| rect.contains(pos))
+            {
+                state.hovered_at = now;
+            }
+        }
+        if state.submenu.is_some() {
+            // Let the hover grace period expire even when the pointer stops
+            // moving outside both menus.
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        ctx.data_mut(|data| data.insert_temp(editor_popup_id(), state));
+        if let Some(command) = popup_ctx.chosen {
+            self.run_command(command);
+        }
+    }
+
+    /// Top-level rows of the editor context menu, in Notepad++-inspired order.
+    fn editor_popup_rows(&self) -> Vec<EditorPopupRow> {
+        let mut rows = vec![
+            EditorPopupRow::cmd(Icon::Undo, "撤销", "edit.undo", Some("Ctrl+Z")),
+            EditorPopupRow::cmd(
+                Icon::Redo,
+                "重做",
+                "edit.redo",
+                Some("Ctrl+Y / Ctrl+Shift+Z"),
+            ),
+            EditorPopupRow::cmd(Icon::Cut, "剪切", "edit.cut", Some("Ctrl+X")).separator(),
+            EditorPopupRow::cmd(Icon::Copy, "复制", "edit.copy", Some("Ctrl+C")),
+            EditorPopupRow::cmd(Icon::Paste, "粘贴", "edit.paste", Some("Ctrl+V")),
+            EditorPopupRow::cmd(Icon::Delete, "删除", "edit.delete", Some("Del")),
+            EditorPopupRow::cmd(Icon::SelectAll, "全选", "edit.select_all", Some("Ctrl+A")),
+            EditorPopupRow::toggle(
+                Icon::ColumnMode,
+                "列选择模式",
+                "edit.toggle_column_mode",
+                self.column_mode,
+            )
+            .separator(),
+            EditorPopupRow::cmd(
+                Icon::Comment,
+                "切换行注释",
+                "edit.toggle_comment",
+                Some("Ctrl+/"),
+            ),
+            EditorPopupRow::submenu(Icon::UpperCase, "大小写与缩进", 0).separator(),
+            EditorPopupRow::submenu(Icon::DuplicateLine, "行操作", 1),
+            EditorPopupRow::submenu(Icon::Fold, "折叠与书签", 2),
+            EditorPopupRow::submenu(Icon::Format, "格式化", 3),
+            EditorPopupRow::submenu(Icon::Find, "查找与导航", 4).separator(),
+            EditorPopupRow::cmd(
+                Icon::Folder,
+                "打开文件所在文件夹",
+                "file.open_containing_folder",
+                None,
+            ),
+            EditorPopupRow::submenu(Icon::Copy, "复制路径", 5),
+            EditorPopupRow::toggle(
+                Icon::Wrap,
+                "自动换行",
+                "view.toggle_word_wrap",
+                self.config.word_wrap,
+            ),
+        ];
+        for row in &mut rows {
+            row.enabled = self.command_enabled(row.command);
+        }
+        rows
+    }
+
+    /// Rows of one editor context submenu, keyed by submenu index.
+    fn editor_submenu_rows(&self, index: u8) -> Vec<EditorPopupRow> {
+        let commands: &[(&str, &str)] = match index {
+            0 => &[
+                ("edit.upper_case", "转换为大写"),
+                ("edit.lower_case", "转换为小写"),
+                ("edit.indent", "增加缩进"),
+                ("edit.unindent", "减少缩进"),
+            ],
+            1 => &[
+                ("edit.duplicate_line", "复制当前行"),
+                ("edit.delete_line", "删除当前行"),
+                ("edit.move_line_up", "上移当前行"),
+                ("edit.move_line_down", "下移当前行"),
+                ("edit.sort_lines_asc", "按字典序升序排序行"),
+                ("edit.sort_lines_desc", "按字典序降序排序行"),
+                ("edit.trim_trailing_whitespace", "清理行尾空白"),
+            ],
+            2 => &[
+                ("edit.fold_toggle", "折叠/展开当前块"),
+                ("edit.fold_all", "折叠全部"),
+                ("edit.unfold_all", "展开全部"),
+                ("bookmark.toggle", "切换书签"),
+                ("bookmark.clear", "清除全部书签"),
+            ],
+            3 => &[
+                ("edit.format_document", "格式化文档"),
+                ("edit.minify_document", "压缩文档"),
+            ],
+            4 => &[
+                ("edit.find", "查找…"),
+                ("edit.replace", "替换…"),
+                ("edit.goto_line", "跳转到行…"),
+                ("search.find_in_files", "在文件中查找…"),
+            ],
+            _ => &[
+                ("edit.copy_path", "复制完整路径"),
+                ("edit.copy_filename", "复制文件名"),
+                ("edit.copy_directory", "复制所在目录路径"),
+            ],
+        };
+        let mut rows = Vec::with_capacity(commands.len());
+        for &(command, label) in commands {
+            let shortcut = commands::find_builtin(command).and_then(|item| item.shortcut);
+            let mut row = EditorPopupRow::cmd(menu_icon(command), label, command, shortcut);
+            row.enabled = self.command_enabled(command);
+            rows.push(row);
+        }
+        rows
+    }
+
+    /// Executes an action chosen from a tab's context menu.
+    fn apply_tab_menu_action(&mut self, action: TabMenuAction) {
+        let target = match action {
+            TabMenuAction::CloseAll | TabMenuAction::CloseUnchanged => None,
+            TabMenuAction::Save(index)
+            | TabMenuAction::SaveAs(index)
+            | TabMenuAction::Reload(index)
+            | TabMenuAction::Close(index)
+            | TabMenuAction::CloseLeft(index)
+            | TabMenuAction::CloseRight(index)
+            | TabMenuAction::CloseOthers(index)
+            | TabMenuAction::OpenFolder(index)
+            | TabMenuAction::CopyPath(index)
+            | TabMenuAction::CopyFilename(index)
+            | TabMenuAction::CopyDirectory(index) => Some(index),
+        };
+        if let Some(index) = target {
+            if index < self.tabs.len() && index != self.active {
+                self.active = index;
+                self.note_tab_switch();
+            }
+        }
+        match action {
+            TabMenuAction::Save(_) => self.run_command("file.save"),
+            TabMenuAction::SaveAs(_) => self.run_command("file.save_as"),
+            TabMenuAction::Reload(_) => self.run_command("file.reload"),
+            TabMenuAction::Close(index) => self.request_close_tab_at(index),
+            TabMenuAction::CloseLeft(index) => self.close_tabs_left_of(index),
+            TabMenuAction::CloseRight(index) => self.close_tabs_right_of(index),
+            TabMenuAction::CloseOthers(_) => self.close_other_tabs(),
+            TabMenuAction::CloseUnchanged => self.run_command("file.close_unchanged"),
+            TabMenuAction::CloseAll => self.close_all_tabs(),
+            TabMenuAction::OpenFolder(_) => self.run_command("file.open_containing_folder"),
+            TabMenuAction::CopyPath(_) => self.run_command("edit.copy_path"),
+            TabMenuAction::CopyFilename(_) => self.run_command("edit.copy_filename"),
+            TabMenuAction::CopyDirectory(_) => self.run_command("edit.copy_directory"),
         }
     }
 
@@ -783,10 +1229,13 @@ impl FerriteApp {
                     let current_encoding = document.encoding();
                     let current_eol = document.line_ending();
                     let (line, col) = tab.editor.caret_line_col();
-                    let location = document
-                        .path()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| tab.display_name.clone());
+                    let remote_label = tab.remote.as_ref().map(|target| target.label());
+                    let location = remote_label.clone().unwrap_or_else(|| {
+                        document
+                            .path()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| tab.display_name.clone())
+                    });
                     let display_name = tab.display_name.clone();
                     let line_count = document.line_count();
                     let len = document.len();
@@ -805,9 +1254,17 @@ impl FerriteApp {
                     let word_wrap = self.config.word_wrap;
                     let show_whitespace = self.config.show_whitespace;
                     let column_mode = self.column_mode;
+                    let markdown_tab = self.registry.find(&language_id).is_some_and(|language| {
+                        language.definition().flavor == ferrite_syntax::LanguageFlavor::Markdown
+                    });
+                    let markdown_rich = self.config.markdown_rich;
 
                     status_label(ui, &display_name, palette.fg, STATUS_FONT_SIZE)
                         .on_hover_text(location);
+                    if let Some(label) = &remote_label {
+                        status_label(ui, "SSH 远程", palette.accent, STATUS_FONT_SIZE)
+                            .on_hover_text(label);
+                    }
                     if is_dirty {
                         status_label(ui, "● 未保存", palette.dirty, STATUS_FONT_SIZE);
                     }
@@ -824,14 +1281,20 @@ impl FerriteApp {
                     }
                     if !status_message.is_empty() {
                         status_separator(ui, &palette);
-                        ui.add(
+                        // Keep the message in a bounded lane so long paths or
+                        // errors ellipsize instead of overlapping the right-hand
+                        // status controls.
+                        let width = (ui.available_width() - 540.0).max(80.0);
+                        let response = ui.add_sized(
+                            [width, 16.0],
                             egui::Label::new(
-                                RichText::new(status_message)
+                                RichText::new(status_message.clone())
                                     .size(STATUS_FONT_SIZE)
                                     .color(palette.tab_inactive_fg),
                             )
                             .truncate(),
                         );
+                        response.on_hover_text(status_message);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -963,6 +1426,18 @@ impl FerriteApp {
                         {
                             actions.toggle_word_wrap = true;
                         }
+                        if markdown_tab
+                            && toggle_chip(
+                                ui,
+                                &palette,
+                                "富文本",
+                                markdown_rich,
+                                "Markdown 富文本编辑：标题、粗体、代码等按排版显示；光标所在行保留源码标记",
+                            )
+                            .clicked()
+                        {
+                            actions.toggle_markdown_rich = true;
+                        }
                     });
                 });
             });
@@ -986,6 +1461,9 @@ impl FerriteApp {
         }
         if actions.toggle_column_mode {
             self.toggle_column_mode();
+        }
+        if actions.toggle_markdown_rich {
+            self.toggle_markdown_rich();
         }
     }
 
@@ -1884,170 +2362,9 @@ impl FerriteApp {
     // Workspace sidebar
     // ------------------------------------------------------------------
 
-    /// Draws the folder tree sidebar when enabled.
+    /// Draws the workspace explorer sidebar.
     pub(crate) fn show_workspace_sidebar(&mut self, ctx: &egui::Context) {
-        let fill = self.palette.sidebar_bg;
-        let palette = self.palette;
-        let mut pick_folder = false;
-        let mut refresh = false;
-        let mut close_folder = false;
-        let mut open_file: Option<std::path::PathBuf> = None;
-        let mut toggle_dir: Option<std::path::PathBuf> = None;
-
-        egui::SidePanel::left("ferrite_workspace_sidebar")
-            .resizable(true)
-            .default_width(240.0)
-            .min_width(160.0)
-            .max_width(480.0)
-            .frame(panel_frame(fill, 8.0, 6.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("资源管理器")
-                            .strong()
-                            .size(12.0)
-                            .color(palette.fg),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Self::icon_button(ui, &palette, Icon::Close, "关闭文件夹", false, true)
-                            .clicked()
-                        {
-                            close_folder = true;
-                        }
-                        let has_folder = self.config.workspace_folder.is_some();
-                        if Self::icon_button(ui, &palette, Icon::Refresh, "刷新", false, has_folder)
-                            .clicked()
-                        {
-                            refresh = true;
-                        }
-                        if Self::icon_button(ui, &palette, Icon::Folder, "打开文件夹…", false, true)
-                            .clicked()
-                        {
-                            pick_folder = true;
-                        }
-                    });
-                });
-                ui.separator();
-                let Some(root) = self.workspace.folder().map(Path::to_path_buf) else {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("尚未打开文件夹").weak());
-                    ui.add_space(4.0);
-                    if ui.button("打开文件夹…").clicked() {
-                        pick_folder = true;
-                    }
-                    return;
-                };
-                ui.label(
-                    RichText::new(
-                        root.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| root.display().to_string()),
-                    )
-                    .strong(),
-                )
-                .on_hover_text(root.display().to_string());
-                if let Some(error) = self.workspace.error().map(str::to_owned) {
-                    ui.label(RichText::new(error).color(palette.error).small());
-                }
-                ui.add_space(2.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                egui::ScrollArea::both()
-                    .id_salt("ferrite_workspace_tree")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.show_workspace_tree(
-                            ui,
-                            &palette,
-                            &root,
-                            0,
-                            &mut open_file,
-                            &mut toggle_dir,
-                        );
-                    });
-            });
-
-        if pick_folder {
-            self.open_folder_dialog();
-        }
-        if refresh {
-            self.refresh_workspace();
-        }
-        if close_folder {
-            self.close_workspace_folder();
-        }
-        if let Some(dir) = toggle_dir {
-            self.workspace.toggle(&dir);
-        }
-        if let Some(path) = open_file {
-            self.open_file(&path);
-        }
-    }
-
-    fn show_workspace_tree(
-        &mut self,
-        ui: &mut egui::Ui,
-        palette: &Palette,
-        dir: &Path,
-        depth: usize,
-        open_file: &mut Option<std::path::PathBuf>,
-        toggle_dir: &mut Option<std::path::PathBuf>,
-    ) {
-        let entries: Vec<WorkspaceEntry> = self.workspace.entries(dir).to_vec();
-        if entries.is_empty() && depth > 0 {
-            ui.label(
-                RichText::new(format!("{}（空）", " ".repeat(depth * 2)))
-                    .weak()
-                    .small(),
-            );
-            return;
-        }
-        let depth = depth.min(12);
-        for entry in entries {
-            let response = if entry.is_dir {
-                let expanded = self.workspace.is_expanded(&entry.path);
-                let icon = if expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                };
-                tree_row(ui, palette, depth, icon, Icon::Folder, &entry.name, false)
-            } else {
-                let active = self
-                    .active_tab()
-                    .and_then(|tab| tab.editor.document().path())
-                    == Some(entry.path.as_path());
-                tree_row(
-                    ui,
-                    palette,
-                    depth,
-                    Icon::File,
-                    Icon::File,
-                    &entry.name,
-                    active,
-                )
-            };
-            if response.clicked() {
-                if entry.is_dir {
-                    *toggle_dir = Some(entry.path.clone());
-                } else {
-                    *open_file = Some(entry.path.clone());
-                }
-            }
-            let response = response.on_hover_text(entry.path.display().to_string());
-            if response.double_clicked() && !entry.is_dir {
-                *open_file = Some(entry.path.clone());
-            }
-            if entry.is_dir && self.workspace.is_expanded(&entry.path) {
-                self.show_workspace_tree(
-                    ui,
-                    palette,
-                    &entry.path,
-                    depth + 1,
-                    open_file,
-                    toggle_dir,
-                );
-            }
-        }
+        self.show_explorer_panel(ctx);
     }
 
     // ------------------------------------------------------------------
@@ -2089,7 +2406,10 @@ impl FerriteApp {
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| match self.prefs_tab {
                         PrefTab::General => {
-                            ui.label("启动时恢复上次会话");
+                            ui.label("恢复上次会话（含未保存编辑）")
+                                .on_hover_text(
+                                    "退出时把打开的标签页、未保存的编辑和未命名文档备份到配置目录的 backup 文件夹，下次启动原样恢复（类似 Notepad++ 的会话快照）",
+                                );
                             ui.checkbox(&mut self.config.restore_session, "");
                             ui.end_row();
                             ui.label("大文件阈值");
@@ -2187,6 +2507,327 @@ impl FerriteApp {
             self.show_preferences = false;
         } else {
             self.show_preferences = open;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SSH remote files
+    // ------------------------------------------------------------------
+    /// Draws the SSH connection manager (saved connections + edit form).
+    ///
+    /// Browsing happens in the persistent remote explorer sidebar, so this
+    /// window only creates, edits, selects or deletes saved connections.
+    pub(crate) fn show_ssh_window(&mut self, ctx: &egui::Context) {
+        if !self.remote.dialog_open {
+            return;
+        }
+        fn ssh_connection_list_row(
+            ui: &mut egui::Ui,
+            palette: &Palette,
+            connection: &ferrite_config::SshConnection,
+            selected: bool,
+        ) -> egui::Response {
+            let width = (ui.available_width() - 46.0).max(80.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 42.0), Sense::click());
+            if selected {
+                ui.painter().rect_filled(rect, 3.0, palette.selection);
+            } else if response.hovered() {
+                ui.painter().rect_filled(rect, 3.0, palette.hover_bg);
+            }
+            let text_x = rect.min.x + 10.0;
+            crate::explorer_panel::draw_clipped_text(
+                ui,
+                pos2(text_x, rect.center().y - 7.0),
+                rect.right() - 8.0,
+                &connection.display_name(),
+                FontId::proportional(12.0),
+                if selected { palette.accent } else { palette.fg },
+            );
+            let subtitle = format!(
+                "{}:{} · {}",
+                connection.host_spec(),
+                connection.effective_port(),
+                connection.start_path()
+            );
+            crate::explorer_panel::draw_clipped_text(
+                ui,
+                pos2(text_x, rect.center().y + 8.0),
+                rect.right() - 8.0,
+                &subtitle,
+                FontId::proportional(10.0),
+                palette.tab_inactive_fg,
+            );
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        }
+        #[derive(Clone)]
+        enum SshAction {
+            New,
+            Select(u64),
+            Delete(u64),
+            Save(bool),
+            Cancel,
+        }
+        let palette = self.palette;
+        let connections = self.config.ssh_connections.clone();
+        let mut open = self.remote.dialog_open;
+        let mut action: Option<SshAction> = None;
+        egui::Window::new("SSH 远程连接")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(800.0)
+            .min_width(720.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "保存一次连接后，它会像资源管理器一样常驻左侧边栏；随时展开目录、点击远程文件打开、编辑并 Ctrl+S 保存回远端。",
+                );
+                ui.weak(
+                    "通过系统 OpenSSH 连接并复用持久 SFTP 会话，支持 ~/.ssh/config、密钥和 ssh-agent。勾选“记住密码”时密码会明文保存在本机 config.json。",
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                let editing_id = self.remote.editing_id;
+                ui.columns(2, |columns| {
+                    let left = &mut columns[0];
+                    left.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("已保存的连接").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("+ 新建").clicked() {
+                                    action = Some(SshAction::New);
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        let confirm_id = ui.id().with("ferrite_ssh_confirm_delete");
+                        let mut confirm_delete: Option<u64> =
+                            ui.data(|data| data.get_temp::<Option<u64>>(confirm_id).flatten());
+                        if connections.is_empty() {
+                            ui.weak("还没有保存的连接，请在右侧填写并点击“保存并连接”。");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("ferrite_ssh_connection_list")
+                                .max_height(330.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for connection in &connections {
+                                        let selected = editing_id == Some(connection.id)
+                                            || (editing_id.is_none()
+                                                && self.remote.selected_id == Some(connection.id));
+                                        let confirming = confirm_delete == Some(connection.id);
+                                        ui.horizontal(|ui| {
+                                            if ssh_connection_list_row(
+                                                ui,
+                                                &palette,
+                                                connection,
+                                                selected,
+                                            )
+                                            .on_hover_text("点击载入右侧表单进行编辑")
+                                            .clicked()
+                                            {
+                                                confirm_delete = None;
+                                                action = Some(SshAction::Select(connection.id));
+                                            }
+                                            let delete_label = if confirming { "确认" } else { "删除" };
+                                            let delete_button =
+                                                egui::Button::new(RichText::new(delete_label).small());
+                                            if ui
+                                                .add_sized([40.0, 42.0], delete_button)
+                                                .on_hover_text(if confirming {
+                                                    "再次点击确认删除该连接"
+                                                } else {
+                                                    "删除已保存的连接"
+                                                })
+                                                .clicked()
+                                            {
+                                                if confirming {
+                                                    action = Some(SshAction::Delete(connection.id));
+                                                    confirm_delete = None;
+                                                } else {
+                                                    confirm_delete = Some(connection.id);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                            if let Some(id) = confirm_delete {
+                                if let Some(connection) =
+                                    connections.iter().find(|connection| connection.id == id)
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(
+                                            palette.error,
+                                            RichText::new(format!(
+                                                "再次点击“确认”将删除 {}",
+                                                connection.display_name()
+                                            ))
+                                            .small(),
+                                        );
+                                        if ui.small_button("取消").clicked() {
+                                            confirm_delete = None;
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        ui.data_mut(|data| {
+                            data.insert_temp(confirm_id, confirm_delete);
+                        });
+                        ui.add_space(6.0);
+                        ui.weak("提示：也可在左侧远程资源管理器中右键连接，进行刷新或编辑。");
+                    });
+
+                    let right = &mut columns[1];
+                    let editing = editing_id.and_then(|id| {
+                        connections
+                            .iter()
+                            .find(|connection| connection.id == id)
+                            .map(|connection| connection.display_name())
+                    });
+                    right.vertical(|ui| {
+                        let heading = match &editing {
+                            Some(name) => format!("编辑连接 · {name}"),
+                            None => "新建连接".to_owned(),
+                        };
+                        ui.label(RichText::new(heading).strong().size(12.0));
+                        ui.add_space(4.0);
+
+                        ui.label(RichText::new("名称（可选）").small().color(palette.tab_inactive_fg));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.remote.name)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("例如：生产服务器"),
+                        );
+                        ui.add_space(4.0);
+
+                        ui.label(
+                            RichText::new("主机 / ~/.ssh/config 别名 *")
+                                .small()
+                                .color(palette.tab_inactive_fg),
+                        );
+                        let host_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.remote.host)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("192.168.0.140 或 myserver"),
+                        );
+                        if self.remote.focus_host {
+                            host_response.request_focus();
+                            self.remote.focus_host = false;
+                            self.focus_editor = false;
+                        }
+                        ui.add_space(4.0);
+
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("端口")
+                                        .small()
+                                        .color(palette.tab_inactive_fg),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.remote.port)
+                                        .desired_width(68.0)
+                                        .hint_text("22"),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("用户名")
+                                        .small()
+                                        .color(palette.tab_inactive_fg),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.remote.user)
+                                        .desired_width(ui.available_width())
+                                        .hint_text("root"),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        ui.label(
+                            RichText::new("密码（留空则使用密钥 / ssh-agent）")
+                                .small()
+                                .color(palette.tab_inactive_fg),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.remote.password)
+                                .desired_width(f32::INFINITY)
+                                .password(true)
+                                .hint_text("未保存密码时，连接会在 ~/.ssh/config 宿主机上尝试无密码登录"),
+                        );
+                        ui.checkbox(&mut self.remote.save_password, "记住密码（明文保存于本机 config.json）");
+                        ui.add_space(4.0);
+
+                        ui.label(
+                            RichText::new("起始目录")
+                                .small()
+                                .color(palette.tab_inactive_fg),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.remote.path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("/ 或 /var/www"),
+                        );
+                        ui.add_space(8.0);
+
+                        if let Some(error) = &self.remote.error {
+                            ui.colored_label(palette.error, error);
+                            ui.add_space(4.0);
+                        }
+
+                        let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("保存并连接").clicked() {
+                                action = Some(SshAction::Save(true));
+                            }
+                            if ui.button("仅保存").clicked() {
+                                action = Some(SshAction::Save(false));
+                            }
+                            if ui.button("取消").clicked() {
+                                action = Some(SshAction::Cancel);
+                            }
+                            if enter_pressed {
+                                action = Some(SshAction::Save(true));
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.weak("点击“保存并连接”后会展开该连接的根目录，侧栏保持打开，可继续展开任意子目录并打开文件。");
+                    });
+                });
+            });
+
+        if !open {
+            self.remote.dialog_open = false;
+            return;
+        }
+        match action {
+            Some(SshAction::New) => {
+                self.remote.reset_form();
+                self.focus_editor = false;
+            }
+            Some(SshAction::Select(id)) => {
+                if let Some(connection) = self
+                    .config
+                    .ssh_connections
+                    .iter()
+                    .find(|connection| connection.id == id)
+                    .cloned()
+                {
+                    self.remote.load_connection(&connection);
+                    self.remote.error = None;
+                    self.focus_editor = false;
+                }
+            }
+            Some(SshAction::Delete(id)) => self.delete_ssh_connection(id),
+            Some(SshAction::Save(connect)) => self.save_ssh_connection(connect),
+            Some(SshAction::Cancel) => {
+                self.remote.dialog_open = false;
+                self.remote.error = None;
+            }
+            None => {}
         }
     }
 
@@ -2314,6 +2955,248 @@ impl FerriteApp {
     // ------------------------------------------------------------------
 
     /// Draws the go-to-line window when open.
+    /// Compact modal shown when creating a file from an explorer folder.
+    pub(crate) fn show_entry_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.entry_dialog.as_ref() else {
+            return;
+        };
+        let palette = self.palette;
+        let kind = preview.kind;
+        let (title, hint, button_label) = match kind {
+            EntryDialogKind::NewFile => ("新建文件", "输入文件名，例如 notes.txt", "创建"),
+            EntryDialogKind::NewFolder => ("新建文件夹", "输入文件夹名，例如 docs", "创建"),
+            EntryDialogKind::Rename => ("重命名", "输入新名称", "重命名"),
+            EntryDialogKind::MoveTo => ("移动到…", "输入目标目录，例如 /opt/app", "移动"),
+            EntryDialogKind::CopyTo => ("复制到…", "输入目标目录，例如 /opt/app", "复制"),
+        };
+        let prefix = match kind {
+            EntryDialogKind::Rename | EntryDialogKind::MoveTo | EntryDialogKind::CopyTo => "源",
+            _ => "位置",
+        };
+        let path_label = match &preview.target {
+            EntryTarget::Local(path) => format!("{prefix}：{}", path.display()),
+            EntryTarget::Remote {
+                connection_id,
+                path,
+            } => {
+                let connection = self
+                    .config
+                    .ssh_connections
+                    .iter()
+                    .find(|connection| connection.id == *connection_id);
+                match connection {
+                    Some(connection) => {
+                        format!("{prefix}：{} · {}", connection.display_name(), path)
+                    }
+                    None => format!("{prefix}：远程连接 #{connection_id} · {path}"),
+                }
+            }
+        };
+        let mut cancel = false;
+        let mut submit = false;
+        {
+            let Some(dialog) = self.entry_dialog.as_mut() else {
+                return;
+            };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_TOP, vec2(0.0, 110.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&path_label)
+                                .size(11.5)
+                                .color(palette.tab_inactive_fg),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&path_label);
+                    ui.add_space(4.0);
+                    let input_id = egui::Id::new("ferrite_entry_dialog_input");
+                    let response = ui.add(
+                        TextEdit::singleline(&mut dialog.input)
+                            .id(input_id)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(hint),
+                    );
+                    if std::mem::take(&mut dialog.focus) {
+                        response.request_focus();
+                    }
+                    if response.changed() {
+                        dialog.error = None;
+                    }
+                    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                    if let Some(error) = &dialog.error {
+                        ui.add_space(3.0);
+                        ui.colored_label(palette.error, error);
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(button_label).clicked() || enter {
+                            submit = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        if cancel {
+            self.entry_dialog = None;
+            self.focus_editor = true;
+            return;
+        }
+        if submit {
+            let Some(dialog) = self.entry_dialog.as_ref() else {
+                return;
+            };
+            let kind = dialog.kind;
+            let target = dialog.target.clone();
+            let input = dialog.input.clone();
+            match self.submit_entry_dialog(kind, &target, &input) {
+                Ok(()) => {
+                    self.entry_dialog = None;
+                    self.focus_editor = true;
+                }
+                Err(error) => {
+                    if let Some(dialog) = self.entry_dialog.as_mut() {
+                        dialog.error = Some(error.clone());
+                        dialog.focus = true;
+                    }
+                    self.status_message = error;
+                }
+            }
+        }
+    }
+
+    /// Shows the modal confirmation for destructive explorer actions.
+    pub(crate) fn show_action_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.confirm_dialog.clone() else {
+            return;
+        };
+        let palette = self.palette;
+        let mut choice: Option<bool> = None;
+        match &dialog {
+            ConfirmDialog::DeleteEntry(info) => {
+                let (name, location) = match &info.target {
+                    EntryTarget::Local(path) => (
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        format!("本地：{}", path.display()),
+                    ),
+                    EntryTarget::Remote {
+                        connection_id,
+                        path,
+                    } => {
+                        let connection = self
+                            .config
+                            .ssh_connections
+                            .iter()
+                            .find(|connection| connection.id == *connection_id);
+                        let server = connection
+                            .map(|connection| connection.display_name())
+                            .unwrap_or_else(|| format!("远程连接 #{connection_id}"));
+                        (
+                            crate::remote::remote_name(path).to_owned(),
+                            format!("远程：{server} · {path}"),
+                        )
+                    }
+                };
+                let noun = if info.is_dir { "文件夹" } else { "文件" };
+                egui::Window::new("确认删除")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_TOP, vec2(0.0, 110.0))
+                    .show(ctx, |ui| {
+                        ui.set_min_width(380.0);
+                        ui.label(format!("确定要永久删除{noun}“{name}”吗？"));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&location)
+                                    .size(11.5)
+                                    .color(palette.tab_inactive_fg),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&location);
+                        ui.add_space(4.0);
+                        if info.is_dir {
+                            ui.colored_label(
+                                palette.accent,
+                                "文件夹及其中的所有内容将被递归删除，此操作不可撤销。",
+                            );
+                        } else {
+                            ui.colored_label(palette.accent, "此操作不可撤销。");
+                        }
+                        if info.open_tabs > 0 {
+                            ui.label(format!("有 {} 个已打开的文件将同时关闭。", info.open_tabs));
+                        }
+                        if info.dirty_tabs > 0 {
+                            ui.colored_label(
+                                palette.error,
+                                format!(
+                                    "其中 {} 个有未保存的更改，删除后这些更改将丢失。",
+                                    info.dirty_tabs
+                                ),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("删除").clicked() {
+                                choice = Some(true);
+                            }
+                            if ui.button("取消").clicked() {
+                                choice = Some(false);
+                            }
+                        });
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            choice = Some(false);
+                        }
+                    });
+            }
+            ConfirmDialog::DeleteConnection { name, .. } => {
+                egui::Window::new("删除 SSH 连接")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_TOP, vec2(0.0, 110.0))
+                    .show(ctx, |ui| {
+                        ui.set_min_width(340.0);
+                        ui.label(format!("确定要删除 SSH 连接“{name}”吗？"));
+                        ui.colored_label(
+                            palette.accent,
+                            "仅移除此保存的连接与浏览缓存，不会删除服务器上的文件。",
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("删除连接").clicked() {
+                                choice = Some(true);
+                            }
+                            if ui.button("取消").clicked() {
+                                choice = Some(false);
+                            }
+                        });
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            choice = Some(false);
+                        }
+                    });
+            }
+        }
+        if let Some(confirmed) = choice {
+            self.confirm_dialog = None;
+            if confirmed {
+                self.apply_confirm_dialog(dialog);
+            } else {
+                self.focus_editor = true;
+            }
+        }
+    }
+
     pub(crate) fn show_goto_window(&mut self, ctx: &egui::Context) {
         if !self.goto.open {
             return;
@@ -2881,31 +3764,31 @@ fn recent_submenu(ui: &mut egui::Ui, app: &mut FerriteApp) {
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(220.0);
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    if recent.is_empty() {
-                        menu_action(ui, &palette, None, "暂无记录", false);
-                        return;
-                    }
-                    for path in &recent {
-                        let label = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        let response = menu_row(
-                            ui,
-                            &palette,
-                            MenuRow {
-                                label: &label,
-                                shortcut: None,
-                                leading: MenuLeading::Icon(Icon::File),
-                                checked: None,
-                                enabled: true,
-                            },
-                        )
-                        .on_hover_text(path.display().to_string());
-                        rows.push(response.rect);
-                    }
+                    menu_popup_rows(ui, 224.0, |ui| {
+                        if recent.is_empty() {
+                            menu_action(ui, &palette, None, "暂无记录", false);
+                            return;
+                        }
+                        for path in &recent {
+                            let label = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let response = menu_row(
+                                ui,
+                                &palette,
+                                MenuRow {
+                                    label: &label,
+                                    shortcut: None,
+                                    leading: MenuLeading::Icon(Icon::File),
+                                    checked: None,
+                                    enabled: true,
+                                },
+                            )
+                            .on_hover_text(path.display().to_string());
+                            rows.push(response.rect);
+                        }
+                    });
                 });
             });
         let popup_rect = area.response.rect;
@@ -2983,15 +3866,23 @@ fn menu_icon(id: &str) -> Icon {
         "file.new" => Icon::New,
         "file.open" => Icon::Open,
         "file.open_folder" => Icon::Folder,
+        "file.open_ssh" => Icon::Open,
         "file.reload" => Icon::Refresh,
+        "file.run" => Icon::Play,
         "file.save" | "file.save_as" => Icon::Save,
         "file.save_all" => Icon::SaveAll,
-        "file.close_tab" | "file.close_others" | "file.close_all" => Icon::Close,
+        "file.close_tab"
+        | "file.close_left"
+        | "file.close_right"
+        | "file.close_others"
+        | "file.close_all"
+        | "file.close_unchanged" => Icon::Close,
+        "file.open_containing_folder" => Icon::Folder,
         "file.exit" => Icon::Exit,
         "edit.undo" => Icon::Undo,
         "edit.redo" => Icon::Redo,
         "edit.cut" => Icon::Cut,
-        "edit.copy" => Icon::Copy,
+        "edit.copy" | "edit.copy_path" | "edit.copy_filename" | "edit.copy_directory" => Icon::Copy,
         "edit.paste" => Icon::Paste,
         "edit.delete" => Icon::Delete,
         "edit.select_all" => Icon::SelectAll,
@@ -3032,6 +3923,7 @@ fn menu_icon(id: &str) -> Icon {
         "view.toggle_highlight" => Icon::Highlight,
         "view.toggle_current_line" => Icon::CurrentLine,
         "view.toggle_indent_guides" => Icon::IndentGuides,
+        "view.toggle_markdown_rich" => Icon::Format,
         "view.toggle_toolbar" => Icon::Toolbar,
         "view.toggle_workspace" => Icon::Sidebar,
         "view.zoom_in" => Icon::ZoomIn,
@@ -3489,24 +4381,294 @@ fn search_hit(tab: &crate::tabs::Tab, found: ferrite_core::SearchMatch) -> Searc
     }
 }
 
+/// Action chosen from a tab's context menu, executed after the tab bar is
+/// drawn so the menu can borrow application state freely.
+#[derive(Debug, Clone, Copy)]
+enum TabMenuAction {
+    Save(usize),
+    SaveAs(usize),
+    Reload(usize),
+    Close(usize),
+    CloseLeft(usize),
+    CloseRight(usize),
+    CloseOthers(usize),
+    CloseUnchanged,
+    CloseAll,
+    OpenFolder(usize),
+    CopyPath(usize),
+    CopyFilename(usize),
+    CopyDirectory(usize),
+}
+
+/// Builder for custom context menus that records the chosen action so it can
+/// be executed once the surrounding panel borrow has ended.
+struct ContextMenuBuilder<'a, T> {
+    ui: &'a mut egui::Ui,
+    palette: &'a Palette,
+    action: &'a mut Option<T>,
+}
+
+impl<'a, T> ContextMenuBuilder<'a, T> {
+    fn new(ui: &'a mut egui::Ui, palette: &'a Palette, action: &'a mut Option<T>) -> Self {
+        Self {
+            ui,
+            palette,
+            action,
+        }
+    }
+
+    fn row(&mut self, icon: Icon, label: &str, shortcut: Option<&str>, enabled: bool, value: T) {
+        let response = menu_row(
+            self.ui,
+            self.palette,
+            MenuRow {
+                label,
+                shortcut,
+                leading: MenuLeading::Icon(icon),
+                checked: None,
+                enabled,
+            },
+        );
+        if enabled && response.clicked() {
+            *self.action = Some(value);
+            self.ui.close_menu();
+        }
+    }
+}
+
+/// Persistent state of the custom editor context popup.
+#[derive(Debug, Clone, Copy, Default)]
+struct EditorPopupState {
+    open: bool,
+    anchor: Pos2,
+    submenu: Option<u8>,
+    submenu_anchor: Option<Rect>,
+    hovered_at: f64,
+    rect: Option<Rect>,
+    submenu_rect: Option<Rect>,
+}
+
+/// Egui data id of [`EditorPopupState`].
+fn editor_popup_id() -> egui::Id {
+    egui::Id::new("ferrite_editor_context_popup")
+}
+
+/// Opens the custom editor context menu at `pos`.
+pub(crate) fn open_editor_context_menu(ctx: &egui::Context, pos: Pos2) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            editor_popup_id(),
+            EditorPopupState {
+                open: true,
+                anchor: pos,
+                ..EditorPopupState::default()
+            },
+        )
+    });
+}
+
+/// Mutable state shared by all rows of the custom editor popup while it is
+/// being drawn; committed back to [`EditorPopupState`] afterwards.
+#[derive(Debug, Clone, Copy)]
+struct EditorPopupCtx {
+    submenu: Option<u8>,
+    submenu_anchor: Option<Rect>,
+    hovered_at: f64,
+    chosen: Option<&'static str>,
+}
+
+/// One row of the custom editor context menu or one of its submenus.
+#[derive(Debug, Clone, Copy)]
+struct EditorPopupRow {
+    icon: Icon,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    command: &'static str,
+    checked: Option<bool>,
+    submenu: Option<u8>,
+    enabled: bool,
+    separator_before: bool,
+}
+
+impl EditorPopupRow {
+    fn cmd(
+        icon: Icon,
+        label: &'static str,
+        command: &'static str,
+        shortcut: Option<&'static str>,
+    ) -> Self {
+        Self {
+            icon,
+            label,
+            shortcut,
+            command,
+            checked: None,
+            submenu: None,
+            enabled: true,
+            separator_before: false,
+        }
+    }
+
+    fn toggle(icon: Icon, label: &'static str, command: &'static str, checked: bool) -> Self {
+        Self {
+            checked: Some(checked),
+            ..Self::cmd(icon, label, command, None)
+        }
+    }
+
+    fn submenu(icon: Icon, label: &'static str, id: u8) -> Self {
+        Self {
+            submenu: Some(id),
+            ..Self::cmd(icon, label, "", None)
+        }
+    }
+
+    fn separator(mut self) -> Self {
+        self.separator_before = true;
+        self
+    }
+}
+
+/// Estimated pixel height of a popup menu holding `rows`, including
+/// separators and frame padding. Used to flip menus that would overflow the
+/// viewport.
+fn menu_popup_height(rows: &[EditorPopupRow]) -> f32 {
+    let mut height = MENU_FRAME_PAD_Y;
+    for row in rows {
+        if row.separator_before {
+            height += MENU_SEPARATOR_HEIGHT;
+        }
+        height += MENU_ROW_HEIGHT + 1.0;
+    }
+    height
+}
+
+/// Lays out the rows of a custom popup menu in a justified vertical layout of
+/// `width` pixels so every row spans the whole menu width. This matches egui's
+/// built-in menus and native menus: hover and click hits cover the entire row
+/// (shortcut hints, submenu arrows and trailing whitespace included), so the
+/// pointer can travel from a submenu entry straight into its submenu.
+fn menu_popup_rows<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.set_width(width - MENU_FRAME_PAD_X);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        add_contents(ui)
+    })
+    .inner
+}
+
+/// Draws one row of the custom editor context menu.
+fn editor_popup_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    row: EditorPopupRow,
+    ctx: &mut EditorPopupCtx,
+) -> egui::Response {
+    let response = menu_row(
+        ui,
+        palette,
+        MenuRow {
+            label: row.label,
+            shortcut: if row.submenu.is_some() {
+                None
+            } else {
+                row.shortcut
+            },
+            leading: MenuLeading::Icon(row.icon),
+            checked: row.checked,
+            enabled: row.enabled,
+        },
+    );
+    if row.submenu.is_some() {
+        // Paint a small solid chevron at the row's right edge to signal a
+        // submenu, matching the native menu look.
+        let center = pos2(response.rect.right() - 12.0, response.rect.center().y);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                pos2(center.x - 3.0, center.y - 4.0),
+                pos2(center.x - 3.0, center.y + 4.0),
+                pos2(center.x + 3.0, center.y),
+            ],
+            if row.enabled {
+                palette.tab_inactive_fg
+            } else {
+                palette.gutter_fg
+            },
+            egui::Stroke::NONE,
+        ));
+    } else if row.enabled && response.clicked() {
+        ctx.chosen = Some(row.command);
+        ctx.submenu = None;
+    }
+    response
+}
+
+/// Draws one submenu of the custom editor context menu and returns its bounds.
+fn draw_editor_submenu(
+    ctx: &egui::Context,
+    palette: &Palette,
+    origin: Pos2,
+    rows: &[EditorPopupRow],
+    popup: &mut EditorPopupCtx,
+) -> Rect {
+    let width = EDITOR_SUBMENU_WIDTH;
+    let height = menu_popup_height(rows);
+    let area = egui::Area::new(editor_popup_id().with("submenu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(origin)
+        .show(ctx, |ui| {
+            ui.interact(
+                Rect::from_min_size(origin, vec2(width, height)),
+                ui.id().with("background"),
+                Sense::click(),
+            );
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                menu_popup_rows(ui, width, |ui| {
+                    for &row in rows {
+                        editor_popup_row(ui, palette, row, popup);
+                    }
+                });
+            });
+        });
+    area.response.rect
+}
+
 /// Paints one tab and returns its click response plus the close-button rect.
 fn draw_tab(
     ui: &mut egui::Ui,
     palette: &Palette,
-    title: &str,
-    dirty: bool,
+    tab: &crate::tabs::Tab,
     active: bool,
+    show_left_separator: bool,
+    max_width: f32,
 ) -> (egui::Response, Rect) {
+    let title = &tab.display_name;
     let font = FontId::proportional(12.0);
+    let dirty = tab.editor.is_dirty();
     let galley = ui
         .painter()
-        .layout_no_wrap(title.to_owned(), font.clone(), palette.tab_fg);
+        .layout_no_wrap(title.clone(), font.clone(), palette.tab_fg);
     let text_width = galley.size().x.min(200.0);
     let dirty_space = if dirty { 10.0 } else { 0.0 };
-    let width = (10.0 + text_width + dirty_space + 24.0).max(76.0);
+    let width = (10.0 + text_width + dirty_space + 24.0)
+        .max(76.0)
+        .min(max_width);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 25.0), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
+    if show_left_separator {
+        // Subtle divider centered in the 3px gap between neighbouring tabs.
+        painter.vline(
+            rect.left() - 1.5,
+            (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+            Stroke::new(1.0_f32, palette.tab_separator),
+        );
+    }
     let fill = if active {
         palette.tab_active
     } else if hovered {
@@ -3534,19 +4696,39 @@ fn draw_tab(
         palette.tab_inactive_fg
     };
     let text_pos = pos2(rect.left() + 9.0, rect.center().y);
-    painter.with_clip_rect(rect.shrink2(vec2(2.0, 0.0))).text(
+    let close_rect =
+        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(14.0, 14.0));
+    let text_right = rect.right() - if dirty { 34.0 } else { 20.0 };
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + 9.0, rect.top()),
+        pos2(text_right, rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).text(
         text_pos,
         Align2::LEFT_CENTER,
         title,
-        font,
+        font.clone(),
         text_color,
     );
+    if galley.size().x > text_clip.width().max(0.0) {
+        let ellipsis_left = (text_right - 9.0).max(rect.left() + 9.0);
+        let cover = Rect::from_min_max(
+            pos2(ellipsis_left, rect.top() + 2.0),
+            pos2(text_right, rect.bottom()),
+        );
+        painter.rect_filled(cover, 0.0, fill);
+        painter.text(
+            pos2(text_right - 1.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "…",
+            font,
+            text_color,
+        );
+    }
     if dirty {
-        let dot_center = pos2(rect.left() + 11.0 + text_width + 3.0, rect.center().y);
+        let dot_center = pos2(rect.right() - 26.0, rect.center().y);
         painter.circle_filled(dot_center, 2.6, palette.dirty);
     }
-    let close_rect =
-        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(14.0, 14.0));
     let pointer_over_close = response
         .hover_pos()
         .is_some_and(|pos| close_rect.contains(pos) || close_rect.expand(2.0).contains(pos));
@@ -3563,59 +4745,6 @@ fn draw_tab(
     painter.line_segment([c + vec2(-3.2, -3.2), c + vec2(3.2, 3.2)], cross);
     painter.line_segment([c + vec2(-3.2, 3.2), c + vec2(3.2, -3.2)], cross);
     (response, close_rect)
-}
-
-/// Paints one compact row of the workspace tree.
-fn tree_row(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    depth: usize,
-    icon: Icon,
-    node_icon: Icon,
-    label: &str,
-    selected: bool,
-) -> egui::Response {
-    let width = ui.available_width().max(120.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 21.0), Sense::click());
-    let painter = ui.painter();
-    let hovered = response.hovered();
-    if selected {
-        painter.rect_filled(rect, 4.0, palette.selection);
-    } else if hovered {
-        painter.rect_filled(rect, 4.0, palette.hover_bg);
-    }
-    let indent = (depth as f32).min(12.0) * 11.0;
-    let icon_size = 12.5;
-    let mut x = rect.left() + 4.0 + indent;
-    let icon_rect = Rect::from_center_size(
-        pos2(x + icon_size * 0.5, rect.center().y),
-        vec2(icon_size, icon_size),
-    );
-    paint_icon(painter, icon_rect, icon, palette.tab_inactive_fg);
-    x += icon_size + 4.0;
-    if icon != node_icon {
-        let node_rect = Rect::from_center_size(
-            pos2(x + icon_size * 0.5, rect.center().y),
-            vec2(icon_size, icon_size),
-        );
-        paint_icon(painter, node_rect, node_icon, palette.tab_inactive_fg);
-        x += icon_size + 4.0;
-    }
-    let text_color = if selected || hovered {
-        palette.fg
-    } else {
-        palette.tab_fg
-    };
-    let font = FontId::proportional(12.5);
-    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 2.0, rect.bottom()));
-    painter.with_clip_rect(clip).text(
-        pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        text_color,
-    );
-    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Selects `range` and builds a status message for the find panel.

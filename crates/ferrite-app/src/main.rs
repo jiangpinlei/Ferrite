@@ -2,10 +2,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ferrite_app::{run, AppError};
+use ferrite_app::{run, AppError, ASKPASS_ENV, ASKPASS_FILE_ENV};
 
 const USAGE: &str = "Ferrite — 现代文本编辑器
 
@@ -17,6 +18,12 @@ const USAGE: &str = "Ferrite — 现代文本编辑器
 ";
 
 fn main() -> ExitCode {
+    // OpenSSH spawns this executable as its askpass helper when a password or
+    // key passphrase is needed: print the secret prepared by the remote
+    // backend and exit without starting the GUI.
+    if std::env::var_os(ASKPASS_ENV).is_some() {
+        return report_askpass_secret();
+    }
     let mut files: Vec<PathBuf> = Vec::new();
     for arg in std::env::args_os().skip(1) {
         let text = arg.to_string_lossy();
@@ -44,6 +51,23 @@ fn main() -> ExitCode {
             report_launch_error(&err);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Prints the secret stored for the askpass helper on stdout.
+fn report_askpass_secret() -> ExitCode {
+    let Some(path) = std::env::var_os(ASKPASS_FILE_ENV) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(secret) = std::fs::read_to_string(path) else {
+        return ExitCode::FAILURE;
+    };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if out.write_all(secret.as_bytes()).is_ok() && out.flush().is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

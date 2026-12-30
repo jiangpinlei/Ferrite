@@ -8,6 +8,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ferrite_config::RemoteLocation;
 use ferrite_core::{Document, Editor};
 use ferrite_syntax::{lex_line, Language, LexerState};
 
@@ -30,6 +31,10 @@ pub(crate) struct HighlightCache {
     tab_width: usize,
     spans_enabled: bool,
     whitespace: bool,
+    /// Whether Markdown lines are projected as rich text.
+    rich_enabled: bool,
+    /// Caret line whose markup markers stay visible in rich mode.
+    rich_caret: Option<usize>,
 }
 
 impl HighlightCache {
@@ -63,7 +68,7 @@ impl HighlightCache {
         first: usize,
         last: usize,
     ) {
-        self.configure(tab_width, language.is_some(), show_whitespace);
+        self.configure(tab_width, language.is_some(), show_whitespace, None);
         let line_count = doc.line_count();
         if line_count == 0 {
             return;
@@ -85,8 +90,9 @@ impl HighlightCache {
         tab_width: usize,
         show_whitespace: bool,
         lines: &[usize],
+        rich_caret: Option<usize>,
     ) {
-        self.configure(tab_width, language.is_some(), show_whitespace);
+        self.configure(tab_width, language.is_some(), show_whitespace, rich_caret);
         let line_count = doc.line_count();
         if line_count == 0 || lines.is_empty() {
             return;
@@ -111,16 +117,38 @@ impl HighlightCache {
         self.evict(first, last);
     }
 
-    fn configure(&mut self, tab_width: usize, spans: bool, show_whitespace: bool) {
+    fn configure(
+        &mut self,
+        tab_width: usize,
+        spans: bool,
+        show_whitespace: bool,
+        rich_caret: Option<usize>,
+    ) {
         let tab_width = tab_width.max(1);
+        let rich_enabled = rich_caret.is_some();
         if self.tab_width != tab_width
             || self.spans_enabled != spans
             || self.whitespace != show_whitespace
+            || self.rich_enabled != rich_enabled
         {
             self.reset();
             self.tab_width = tab_width;
             self.spans_enabled = spans;
             self.whitespace = show_whitespace;
+            self.rich_enabled = rich_enabled;
+            self.rich_caret = rich_caret;
+            return;
+        }
+        if self.rich_caret != rich_caret {
+            // Only the two affected lines change between raw and rendered
+            // form; everything else stays cached.
+            if let Some(old) = self.rich_caret {
+                self.lines.remove(&old);
+            }
+            if let Some(new) = rich_caret {
+                self.lines.remove(&new);
+            }
+            self.rich_caret = rich_caret;
         }
     }
 
@@ -180,6 +208,7 @@ impl HighlightCache {
     ) {
         let tab_width = self.tab_width;
         let show_whitespace = self.whitespace;
+        let rich_caret = self.rich_caret;
         let want_from = first.saturating_sub(CACHE_MARGIN);
         let want_to = last.saturating_add(CACHE_MARGIN).min(line_count - 1);
         let (start, mut state) = match self.checkpoints.range(..=want_from).next_back() {
@@ -193,12 +222,17 @@ impl HighlightCache {
             let Ok(text) = doc.read_line_text(idx) else {
                 break;
             };
+            let in_fence = state.in_markdown_fence();
             let spans = lex_line(language, &text, &mut state);
-            if idx >= want_from {
-                self.lines.insert(
-                    idx,
-                    build_display_line(&text, &spans, tab_width, show_whitespace),
-                );
+            if idx >= want_from && !self.lines.contains_key(&idx) {
+                let line = match rich_caret {
+                    Some(caret) => {
+                        let code_block = in_fence || crate::markdown::is_fence_delimiter(&text);
+                        crate::markdown::build_rich_line(&text, code_block, idx == caret, tab_width)
+                    }
+                    None => build_display_line(&text, &spans, tab_width, show_whitespace),
+                };
+                self.lines.insert(idx, line);
             }
         }
     }
@@ -233,6 +267,9 @@ pub(crate) struct Tab {
     pub(crate) display_name: String,
     /// Editing state, undo history and document.
     pub(crate) editor: Editor,
+    /// SSH origin when this tab is a cached remote file rather than a plain
+    /// local file; saves upload the buffer back to this location.
+    pub(crate) remote: Option<RemoteLocation>,
     /// Language used for highlighting.
     pub(crate) language_id: String,
     /// Top visible line.
@@ -280,6 +317,7 @@ impl Tab {
             id,
             display_name: display_name.into(),
             editor,
+            remote: None,
             language_id: language_id.into(),
             scroll_line: 0,
             scroll_frac: 0.0,
@@ -682,6 +720,28 @@ mod tests {
     }
 
     #[test]
+    fn rich_markdown_cache_only_reprojects_caret_line() {
+        let registry = LanguageRegistry::with_builtins();
+        let markdown = registry.find("markdown").expect("markdown builtin");
+        let doc = Document::from_text("# Title\n\n**bold** text\n\n- item\n");
+        let mut cache = HighlightCache::default();
+        cache.prepare_lines(&doc, Some(markdown), 4, false, &[0, 1, 2, 3, 4], Some(0));
+        // Caret line keeps its markers; other lines are rendered rich.
+        assert_eq!(cache.line(0).expect("line 0").display, "# Title");
+        assert_eq!(cache.line(2).expect("line 2").display, "bold text");
+        assert_eq!(cache.line(4).expect("line 4").display, "• item");
+        let long_line = cache.line(2).expect("line 2").clone();
+
+        // Moving the caret to line 2 only rebuilds the old and new caret
+        // lines; the untouched cached projection survives.
+        cache.prepare_lines(&doc, Some(markdown), 4, false, &[0, 1, 2, 3, 4], Some(2));
+        assert_eq!(cache.line(0).expect("line 0").display, "Title");
+        assert_eq!(cache.line(2).expect("line 2").display, "**bold** text");
+        assert_eq!(cache.line(4).expect("line 4").display, "• item");
+        assert_ne!(cache.line(2).expect("line 2").display, long_line.display);
+    }
+
+    #[test]
     fn prepare_lines_handles_non_contiguous_visible_lines() {
         let language = rust_language();
         let mut text = String::new();
@@ -691,7 +751,14 @@ mod tests {
         let doc = Document::from_text(&text);
         let mut cache = HighlightCache::default();
         let folded_target = CHECKPOINT_INTERVAL * 2 + 3;
-        cache.prepare_lines(&doc, Some(&language), 4, false, &[0, 1, folded_target]);
+        cache.prepare_lines(
+            &doc,
+            Some(&language),
+            4,
+            false,
+            &[0, 1, folded_target],
+            None,
+        );
         assert!(cache.line(0).is_some());
         assert!(cache.line(1).is_some());
         let target = cache.line(folded_target).expect("target cached");
