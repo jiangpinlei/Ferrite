@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-text-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Reference plugin for Ferrite: document statistics and line tools"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "ferrite_text_tools"
+path = "src/lib.rs"
+
+[dependencies]
+ferrite-plugin.workspace = true
+thiserror.workspace = true

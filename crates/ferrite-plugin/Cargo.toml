@@ -1,0 +1,21 @@
+[package]
+name = "ferrite-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Stable extension API for Ferrite: commands, plugins and asset packs"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "ferrite_plugin"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+thiserror.workspace = true
+ferrite-syntax.workspace = true

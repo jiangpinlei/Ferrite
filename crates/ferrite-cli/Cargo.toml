@@ -1,0 +1,21 @@
+[package]
+name = "ferrite-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless companion CLI and benchmark harness for Ferrite"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "ferrite-cli"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

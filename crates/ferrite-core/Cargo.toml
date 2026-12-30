@@ -1,0 +1,26 @@
+[package]
+name = "ferrite-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Document engine for Ferrite: lazy mmap buffer, piece table, line index, search and undo"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "ferrite_core"
+path = "src/lib.rs"
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+regex.workspace = true
+encoding_rs.workspace = true
+chardetng.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+simdutf8.workspace = true

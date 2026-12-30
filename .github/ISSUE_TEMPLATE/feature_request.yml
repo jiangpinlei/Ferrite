@@ -1,0 +1,23 @@
+name: Feature request / 功能建议
+description: Suggest an idea or improvement for Ferrite / 提出新功能或改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case / 想解决的问题或使用场景
+      placeholder: Describe the workflow where Ferrite currently falls short. / 描述目前工作流中不方便的地方。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 建议方案
+      description: Mention whether it fits Notepad++ style workflows, shortcuts, or an existing plugin API. / 可说明是否符合 Notepad++ 风格工作流、快捷键或现有插件接口。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / 考虑过的替代方案

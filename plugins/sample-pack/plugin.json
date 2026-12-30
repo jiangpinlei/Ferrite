@@ -1,0 +1,8 @@
+{
+  "id": "sample-pack",
+  "name": "Sample Language Pack",
+  "version": "1.0.0",
+  "description": "示例资源包：为 Ferrite 增加 .log 日志文件的语法高亮（无需重新编译）",
+  "author": "Ferrite Contributors",
+  "enabled": true
+}

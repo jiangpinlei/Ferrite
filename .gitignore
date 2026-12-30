@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target
+**/target/
+/dist
+**/*.rs.bk
+*.pdb
+
+# Benchmark and scratch outputs
+.ferrite-bench/
+bench-output/
+
+# Local Cargo registry mirror overrides (each contributor configures their own)
+/.cargo/config.toml
+
+# IDE / editor settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python bytecode (icon generator script)
+__pycache__/
+*.pyc
+
+# Local agent workspace metadata
+.workbuddy/
+
+# Preview-tool cache metadata
+*.miora
+/assets/icon_exe_extracted.png

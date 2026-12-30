@@ -1,0 +1,31 @@
+[package]
+name = "ferrite-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Ferrite desktop editor (egui/eframe)"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "ferrite_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-syntax.workspace = true
+ferrite-plugin.workspace = true
+ferrite-text-tools.workspace = true
+ferrite-config.workspace = true
+thiserror.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

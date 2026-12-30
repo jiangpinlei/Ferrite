@@ -1,0 +1,12 @@
+{
+  "id": "log",
+  "name": "Log File",
+  "extensions": ["log"],
+  "flavor": "generic",
+  "line_comments": ["#"],
+  "string_delimiters": ["\"", "'"],
+  "case_insensitive": true,
+  "keywords": ["TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"],
+  "types": ["HTTP", "HTTPS", "TCP", "UDP", "GRPC"],
+  "constants": ["true", "false", "null", "none"]
+}

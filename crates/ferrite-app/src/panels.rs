@@ -1,0 +1,3678 @@
+//! Menu bar, toolbar, tab bar, status bar, panels and floating windows.
+
+use std::ops::Range;
+use std::path::Path;
+
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Modifiers, Rect,
+    RichText, Sense, Stroke, TextEdit,
+};
+use ferrite_core::{Encoding, LineEnding};
+
+use crate::app::{FerriteApp, FindTab, PrefTab, SearchHit, SearchMode};
+use crate::commands;
+use crate::find_files::make_preview;
+use crate::icons::{paint_check_mark, paint_icon, paint_icon_tinted, Icon};
+use crate::theme::{panel_frame, Palette};
+use crate::workspace::WorkspaceEntry;
+
+/// Shortcut reference shown in the help window.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("新建文件 / 打开文件 / 保存", "Ctrl+N / Ctrl+O / Ctrl+S"),
+    ("另存为 / 全部保存", "Ctrl+Shift+S / 文件菜单"),
+    ("关闭标签页", "Ctrl+W"),
+    ("重新加载", "Ctrl+R"),
+    ("撤销 / 重做", "Ctrl+Z / Ctrl+Y 或 Ctrl+Shift+Z"),
+    ("剪切 / 复制 / 粘贴", "Ctrl+X / Ctrl+C / Ctrl+V"),
+    ("全选", "Ctrl+A"),
+    ("按词删除", "Ctrl+Backspace / Ctrl+Delete"),
+    ("查找 / 替换", "Ctrl+F / Ctrl+H"),
+    ("查找下一个 / 上一个", "F3 / Shift+F3"),
+    ("在文件中查找", "Ctrl+Shift+F"),
+    ("跳转到行", "Ctrl+G"),
+    ("命令面板", "Ctrl+Shift+P"),
+    ("复制当前行 / 删除当前行", "Ctrl+D / Ctrl+Shift+L"),
+    ("上移 / 下移行", "Ctrl+Shift+↑ / Ctrl+Shift+↓"),
+    ("切换行注释", "Ctrl+/"),
+    ("折叠 / 展开当前块", "Ctrl+Shift+[ 或行号右侧折叠槽"),
+    (
+        "全部折叠 / 全部展开",
+        "Ctrl+Alt+[ / Ctrl+Alt+]（或工具栏图标）",
+    ),
+    (
+        "格式化 / 压缩文档",
+        "Ctrl+Alt+F / Ctrl+Alt+M（或工具栏图标）",
+    ),
+    ("转换为大写 / 小写", "Ctrl+Shift+U / Ctrl+U"),
+    ("切换书签 / 上一下书签", "Ctrl+F2 / F2、Shift+F2"),
+    ("列选择（矩形）", "Alt+拖动 或 开启列模式后拖动"),
+    ("调整列选区 / 退出", "列模式下方向键 · Esc"),
+    ("放大 / 缩小 / 重置字号", "Ctrl+= / Ctrl+- / Ctrl+0"),
+    ("缩进 / 反缩进", "Tab / Shift+Tab"),
+    ("切换标签页", "Ctrl+Tab / Ctrl+Shift+Tab"),
+    ("全屏", "F11"),
+    ("按词移动 / 按页移动", "Ctrl+←/→ · PageUp/PageDown"),
+    ("按行选择 / 按词选择", "点击行号栏 / 双击文本"),
+];
+
+/// All selectable text encodings, in status-bar order.
+const ENCODINGS: [Encoding; 9] = [
+    Encoding::Utf8,
+    Encoding::Utf8Bom,
+    Encoding::Utf16Le,
+    Encoding::Utf16Be,
+    Encoding::Gb18030,
+    Encoding::Big5,
+    Encoding::ShiftJis,
+    Encoding::EucKr,
+    Encoding::Windows1252,
+];
+
+/// All selectable line endings, in status-bar order.
+const LINE_ENDINGS: [LineEnding; 3] = [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr];
+
+/// Toolbar entries: `(icon, command id, tooltip, toggle state)`.
+const TOOLBAR: &[(Icon, &str, &str, ToolbarState)] = &[
+    (Icon::New, "file.new", "新建 (Ctrl+N)", ToolbarState::Plain),
+    (
+        Icon::Open,
+        "file.open",
+        "打开文件 (Ctrl+O)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Folder,
+        "file.open_folder",
+        "打开文件夹",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Save,
+        "file.save",
+        "保存 (Ctrl+S)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::SaveAll,
+        "file.save_all",
+        "全部保存",
+        ToolbarState::Plain,
+    ),
+    (Icon::Cut, "edit.cut", "剪切 (Ctrl+X)", ToolbarState::Plain),
+    (
+        Icon::Copy,
+        "edit.copy",
+        "复制 (Ctrl+C)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Paste,
+        "edit.paste",
+        "粘贴 (Ctrl+V)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Undo,
+        "edit.undo",
+        "撤销 (Ctrl+Z)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Redo,
+        "edit.redo",
+        "重做 (Ctrl+Y)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Find,
+        "edit.find",
+        "查找 (Ctrl+F)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Replace,
+        "edit.replace",
+        "替换 (Ctrl+H)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::FoldAll,
+        "edit.fold_all",
+        "全部折叠 (Ctrl+Alt+[)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::UnfoldAll,
+        "edit.unfold_all",
+        "全部展开 (Ctrl+Alt+])",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Format,
+        "edit.format_document",
+        "格式化文档 (Ctrl+Alt+F，支持 JSON/JSONC/JSON5/JSONL、SQL、XML/HTML)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Minify,
+        "edit.minify_document",
+        "压缩文档 (Ctrl+Alt+M，支持 JSON 与 SQL 等)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Wrap,
+        "view.toggle_word_wrap",
+        "自动换行",
+        ToolbarState::WordWrap,
+    ),
+    (
+        Icon::Whitespace,
+        "view.toggle_whitespace",
+        "显示空白字符",
+        ToolbarState::Whitespace,
+    ),
+    (
+        Icon::ColumnMode,
+        "edit.toggle_column_mode",
+        "列模式（矩形选择，等同 Alt+拖动）",
+        ToolbarState::ColumnMode,
+    ),
+    (
+        Icon::Bookmark,
+        "bookmark.toggle",
+        "切换书签 (Ctrl+F2)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::ZoomOut,
+        "view.zoom_out",
+        "缩小字号 (Ctrl+-)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::ZoomIn,
+        "view.zoom_in",
+        "放大字号 (Ctrl+=)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Sidebar,
+        "view.toggle_workspace",
+        "文件夹侧栏",
+        ToolbarState::Workspace,
+    ),
+    (
+        Icon::Theme,
+        "view.toggle_theme",
+        "切换深浅主题",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Settings,
+        "settings.preferences",
+        "首选项",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Command,
+        "edit.command_palette",
+        "命令面板 (Ctrl+Shift+P)",
+        ToolbarState::Plain,
+    ),
+    (
+        Icon::Fullscreen,
+        "view.fullscreen",
+        "全屏 (F11)",
+        ToolbarState::Plain,
+    ),
+];
+
+/// How a toolbar button reflects configuration state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarState {
+    /// Ordinary push button.
+    Plain,
+    /// Highlighted while word wrap is enabled.
+    WordWrap,
+    /// Highlighted while whitespace markers are shown.
+    Whitespace,
+    /// Highlighted while column selection mode is enabled.
+    ColumnMode,
+    /// Highlighted while the workspace sidebar is shown.
+    Workspace,
+}
+
+/// Status-bar actions applied after the panel closure releases its borrows.
+#[derive(Debug, Default)]
+struct StatusActions {
+    encoding: Option<Encoding>,
+    line_ending: Option<LineEnding>,
+    language: Option<String>,
+    auto_language: bool,
+    toggle_word_wrap: bool,
+    toggle_whitespace: bool,
+    toggle_column_mode: bool,
+}
+
+/// Font size used across the compact status bar and flat chips.
+const STATUS_FONT_SIZE: f32 = 11.0;
+
+/// Font size of labels inside drop-down menus.
+const MENU_FONT_SIZE: f32 = 12.5;
+
+/// Height of one drop-down menu row.
+const MENU_ROW_HEIGHT: f32 = 22.0;
+
+/// Horizontal padding before the leading icon column.
+const MENU_ROW_PAD: f32 = 5.0;
+
+/// Width of the leading icon (or check mark) column.
+const MENU_ICON_COLUMN: f32 = 20.0;
+
+/// Gap between the icon column and the label.
+const MENU_LABEL_GAP: f32 = 4.0;
+
+/// Size of the vector icon painted in a menu row.
+const MENU_ICON_SIZE: f32 = 14.0;
+
+/// Width reserved for the trailing check mark of toggle entries.
+const MENU_CHECK_COLUMN: f32 = 12.0;
+
+/// Gap between the label and the trailing check mark.
+const MENU_CHECK_GAP: f32 = 10.0;
+
+/// Gap between a row label and its trailing shortcut or check mark.
+const MENU_TRAILING_GAP: f32 = 12.0;
+
+/// Horizontal padding after the trailing shortcut.
+const MENU_ROW_RIGHT_PAD: f32 = 8.0;
+
+/// Maximum number of matches kept in a find result list.
+const MAX_LISTED_HITS: usize = 2000;
+
+/// Width of the floating find/replace dialog's content.
+const FIND_DIALOG_WIDTH: f32 = 560.0;
+
+/// Width of the query and replacement text fields inside the find dialog.
+const FIND_FIELD_WIDTH: f32 = 440.0;
+
+/// Maximum height of the result list inside the find dialog.
+const FIND_RESULTS_HEIGHT: f32 = 170.0;
+
+impl FerriteApp {
+    // ------------------------------------------------------------------
+    // Shared widgets
+    // ------------------------------------------------------------------
+
+    /// Paints a compact square icon button and returns its interaction response.
+    fn icon_button(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        icon: Icon,
+        tooltip: &str,
+        selected: bool,
+        enabled: bool,
+    ) -> egui::Response {
+        let size = vec2(22.0, 22.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let hovered = enabled && response.hovered();
+        let painter = ui.painter();
+        if selected && enabled {
+            painter.rect_filled(rect, 4.0, palette.accent_alpha(42));
+        } else if hovered {
+            painter.rect_filled(rect, 4.0, palette.hover_bg);
+        }
+        let color = if selected || hovered {
+            palette.fg
+        } else {
+            palette.tab_inactive_fg
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+        if enabled {
+            paint_icon_tinted(painter, icon_rect, icon, color, palette.toolbar_bg);
+        } else {
+            paint_icon(painter, icon_rect, icon, palette.gutter_fg);
+        }
+        if selected && enabled {
+            let y = rect.bottom() - 0.75;
+            painter.line_segment(
+                [pos2(rect.left() + 5.0, y), pos2(rect.right() - 5.0, y)],
+                Stroke::new(2.0_f32, palette.accent),
+            );
+        }
+        response.on_hover_text(tooltip)
+    }
+
+    fn toolbar_selected(&self, state: ToolbarState) -> bool {
+        match state {
+            ToolbarState::Plain => false,
+            ToolbarState::WordWrap => self.config.word_wrap,
+            ToolbarState::Whitespace => self.config.show_whitespace,
+            ToolbarState::ColumnMode => self.column_mode,
+            ToolbarState::Workspace => self.config.show_workspace,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Menu bar
+    // ------------------------------------------------------------------
+
+    /// Draws the application menu bar.
+    pub(crate) fn show_menu_bar(&mut self, ctx: &egui::Context) {
+        handle_recent_popup_press(ctx, self);
+        let fill = self.palette.chrome_bg;
+        egui::TopBottomPanel::top("ferrite_menu_bar")
+            .frame(panel_frame(fill, 7.0, 0.0))
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                egui::menu::bar(ui, |ui| {
+                    self.file_menu(ui);
+                    self.edit_menu(ui);
+                    self.search_menu(ui);
+                    self.view_menu(ui);
+                    self.encoding_menu(ui);
+                    self.language_menu(ui);
+                    self.plugin_menu(ui);
+                    ui.menu_button("设置", |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        menu_command(ui, self, "settings.preferences");
+                    });
+                    ui.menu_button("帮助", |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        menu_command(ui, self, "help.shortcuts");
+                        menu_command(ui, self, "help.about");
+                    });
+                });
+            });
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("文件", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            menu_command(ui, self, "file.new");
+            menu_command(ui, self, "file.open");
+            menu_command(ui, self, "file.open_folder");
+            menu_command(ui, self, "file.reload");
+            ui.separator();
+            menu_command(ui, self, "file.save");
+            menu_command(ui, self, "file.save_as");
+            menu_command(ui, self, "file.save_all");
+            ui.separator();
+            recent_submenu(ui, self);
+            ui.separator();
+            menu_command(ui, self, "file.close_tab");
+            menu_command(ui, self, "file.close_others");
+            menu_command(ui, self, "file.close_all");
+            ui.separator();
+            menu_command(ui, self, "file.exit");
+        });
+    }
+
+    fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("编辑", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            menu_command(ui, self, "edit.undo");
+            menu_command(ui, self, "edit.redo");
+            ui.separator();
+            menu_command(ui, self, "edit.cut");
+            menu_command(ui, self, "edit.copy");
+            menu_command(ui, self, "edit.paste");
+            menu_command(ui, self, "edit.delete");
+            menu_command(ui, self, "edit.select_all");
+            menu_toggle(ui, self, "edit.toggle_column_mode", self.column_mode);
+            ui.separator();
+            menu_command(ui, self, "edit.duplicate_line");
+            menu_command(ui, self, "edit.delete_line");
+            menu_command(ui, self, "edit.move_line_up");
+            menu_command(ui, self, "edit.move_line_down");
+            menu_command(ui, self, "edit.toggle_comment");
+            ui.separator();
+            menu_command(ui, self, "edit.indent");
+            menu_command(ui, self, "edit.unindent");
+            menu_command(ui, self, "edit.upper_case");
+            menu_command(ui, self, "edit.lower_case");
+            menu_command(ui, self, "edit.trim_trailing_whitespace");
+            menu_command(ui, self, "edit.sort_lines_asc");
+            menu_command(ui, self, "edit.sort_lines_desc");
+            ui.separator();
+            menu_command(ui, self, "edit.fold_toggle");
+            menu_command(ui, self, "edit.fold_all");
+            menu_command(ui, self, "edit.unfold_all");
+            ui.separator();
+            menu_command(ui, self, "edit.format_document");
+            menu_command(ui, self, "edit.minify_document");
+            ui.separator();
+            menu_command(ui, self, "edit.command_palette");
+        });
+    }
+
+    fn search_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("搜索", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            menu_command(ui, self, "edit.find");
+            menu_command(ui, self, "edit.replace");
+            menu_command(ui, self, "search.find_next");
+            menu_command(ui, self, "search.find_prev");
+            menu_command(ui, self, "search.find_in_files");
+            menu_command(ui, self, "search.count");
+            menu_command(ui, self, "search.mark_all");
+            menu_command(ui, self, "search.clear_marks");
+            ui.separator();
+            let bookmark_on = self
+                .active_tab()
+                .is_some_and(|tab| tab.is_bookmarked(tab.editor.caret_line_col().0));
+            menu_toggle(ui, self, "bookmark.toggle", bookmark_on);
+            menu_command(ui, self, "bookmark.next");
+            menu_command(ui, self, "bookmark.previous");
+            menu_command(ui, self, "bookmark.clear");
+            ui.separator();
+            menu_command(ui, self, "edit.goto_line");
+        });
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("视图", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_line_numbers",
+                self.config.show_line_numbers,
+            );
+            menu_toggle(ui, self, "view.toggle_word_wrap", self.config.word_wrap);
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_whitespace",
+                self.config.show_whitespace,
+            );
+            menu_toggle(ui, self, "edit.toggle_column_mode", self.column_mode);
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_highlight",
+                self.config.syntax_highlighting,
+            );
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_current_line",
+                self.config.highlight_current_line,
+            );
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_indent_guides",
+                self.config.show_indent_guides,
+            );
+            ui.separator();
+            menu_toggle(ui, self, "view.toggle_toolbar", self.config.show_toolbar);
+            menu_toggle(
+                ui,
+                self,
+                "view.toggle_workspace",
+                self.config.show_workspace,
+            );
+            ui.separator();
+            menu_command(ui, self, "view.zoom_in");
+            menu_command(ui, self, "view.zoom_out");
+            menu_command(ui, self, "view.zoom_reset");
+            ui.separator();
+            menu_command(ui, self, "view.toggle_theme");
+            menu_command(ui, self, "view.fullscreen");
+        });
+    }
+
+    fn encoding_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("编码", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let palette = self.palette;
+            let has_tab = self.active_tab().is_some();
+            let (current_encoding, current_eol) = match self.active_tab() {
+                Some(tab) => (
+                    Some(tab.editor.document().encoding()),
+                    Some(tab.editor.document().line_ending()),
+                ),
+                None => (None, None),
+            };
+            for encoding in ENCODINGS {
+                let selected = current_encoding == Some(encoding);
+                if menu_choice(ui, &palette, encoding.label(), selected, has_tab).clicked() {
+                    ui.close_menu();
+                    if let Some(command) = encoding_command(encoding) {
+                        self.run_command(command);
+                    }
+                }
+            }
+            ui.separator();
+            for line_ending in LINE_ENDINGS {
+                let selected = current_eol == Some(line_ending);
+                if menu_choice(
+                    ui,
+                    &palette,
+                    line_ending_label(line_ending),
+                    selected,
+                    has_tab,
+                )
+                .clicked()
+                {
+                    ui.close_menu();
+                    self.set_active_line_ending(line_ending);
+                }
+            }
+        });
+    }
+
+    fn language_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("语言", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let palette = self.palette;
+            let current = self
+                .active_tab()
+                .map(|tab| tab.language_id.clone())
+                .unwrap_or_default();
+            if menu_action(ui, &palette, Some(Icon::Refresh), "按扩展名自动检测", true).clicked()
+            {
+                ui.close_menu();
+                self.auto_detect_language();
+            }
+            ui.separator();
+            let languages: Vec<(String, String)> = self
+                .registry
+                .languages()
+                .iter()
+                .map(|language| (language.id().to_owned(), language.name().to_owned()))
+                .collect();
+            for (id, name) in languages {
+                if menu_choice(ui, &palette, &name, current == id, true).clicked() {
+                    ui.close_menu();
+                    self.set_active_language(&id);
+                }
+            }
+        });
+    }
+
+    fn plugin_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("插件", |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let palette = self.palette;
+            let entries: Vec<(String, String, Option<String>)> = self
+                .host
+                .registry()
+                .iter()
+                .map(|command| {
+                    (
+                        command.id().to_owned(),
+                        command.title().to_owned(),
+                        command.shortcut().map(str::to_owned),
+                    )
+                })
+                .collect();
+            for (id, title, shortcut) in entries {
+                let enabled = self.command_enabled(&id);
+                let response = menu_row(
+                    ui,
+                    &palette,
+                    MenuRow {
+                        label: &title,
+                        shortcut: shortcut.as_deref(),
+                        leading: MenuLeading::Icon(Icon::Plugin),
+                        checked: None,
+                        enabled,
+                    },
+                );
+                if enabled && response.clicked() {
+                    ui.close_menu();
+                    self.run_command(&id);
+                }
+            }
+            if !self.host.errors().is_empty() || !self.host.manifests().is_empty() {
+                ui.separator();
+            }
+            menu_command(ui, self, "plugins.manager");
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Toolbar
+    // ------------------------------------------------------------------
+
+    /// Draws the flat icon toolbar.
+    pub(crate) fn show_toolbar(&mut self, ctx: &egui::Context) {
+        let fill = self.palette.toolbar_bg;
+        let palette = self.palette;
+        egui::TopBottomPanel::top("ferrite_toolbar")
+            .frame(panel_frame(fill, 5.0, 2.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("ferrite_toolbar_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
+                            for (index, &(icon, id, tooltip, state)) in TOOLBAR.iter().enumerate() {
+                                if matches!(index, 5 | 8 | 10 | 12 | 14 | 16 | 20 | 22) {
+                                    toolbar_separator(ui, &palette);
+                                }
+                                let selected = self.toolbar_selected(state);
+                                let enabled = self.command_enabled(id);
+                                let response = Self::icon_button(
+                                    ui, &palette, icon, tooltip, selected, enabled,
+                                );
+                                if response.clicked() && enabled {
+                                    self.run_command(id);
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    // ------------------------------------------------------------------
+    // Tab bar
+    // ------------------------------------------------------------------
+
+    /// Draws the custom tab strip with dirty markers and close buttons.
+    pub(crate) fn show_tab_bar(&mut self, ctx: &egui::Context) {
+        let fill = self.palette.chrome_bg;
+        let palette = self.palette;
+        let mut activate: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut create = false;
+        egui::TopBottomPanel::top("ferrite_tab_bar")
+            .frame(panel_frame(fill, 6.0, 0.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("ferrite_tab_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                            for (index, tab) in self.tabs.iter().enumerate() {
+                                let active = index == self.active;
+                                let hover_text = tab
+                                    .editor
+                                    .document()
+                                    .path()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| tab.display_name.clone());
+                                let (response, close_rect) = draw_tab(
+                                    ui,
+                                    &palette,
+                                    &tab.display_name,
+                                    tab.editor.is_dirty(),
+                                    active,
+                                );
+                                let response = response.on_hover_text(hover_text);
+                                if response.middle_clicked() {
+                                    close = Some(index);
+                                } else if response.clicked() {
+                                    let clicked_close = ui
+                                        .input(|i| i.pointer.interact_pos())
+                                        .is_some_and(|pos| close_rect.contains(pos));
+                                    if clicked_close {
+                                        close = Some(index);
+                                    } else {
+                                        activate = Some(index);
+                                    }
+                                }
+                            }
+                            if Self::icon_button(
+                                ui,
+                                &palette,
+                                Icon::Plus,
+                                "新建标签页 (Ctrl+N)",
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                create = true;
+                            }
+                        });
+                    });
+                let bounds = ui.max_rect();
+                ui.painter().hline(
+                    bounds.x_range(),
+                    bounds.bottom() - 0.5,
+                    Stroke::new(1.0_f32, palette.separator),
+                );
+            });
+        if let Some(index) = activate {
+            if index != self.active && index < self.tabs.len() {
+                self.active = index;
+                self.note_tab_switch();
+            }
+        }
+        if let Some(index) = close {
+            self.request_close_tab_at(index);
+        }
+        if create {
+            self.new_tab();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Status bar
+    // ------------------------------------------------------------------
+
+    /// Draws the flat status bar with encoding, line-ending, language pickers
+    /// and quick view toggles.
+    pub(crate) fn show_status_bar(&mut self, ctx: &egui::Context) {
+        let fill = self.palette.chrome_bg;
+        let palette = self.palette;
+        let mut actions = StatusActions::default();
+        egui::TopBottomPanel::bottom("ferrite_status_bar")
+            .frame(panel_frame(fill, 7.0, 1.0))
+            .show(ctx, |ui| {
+                let clip = ui.clip_rect();
+                ui.painter().hline(
+                    clip.x_range(),
+                    clip.top() + 0.5,
+                    Stroke::new(1.0_f32, palette.separator),
+                );
+                ui.horizontal(|ui| {
+                    flat_widgets(ui, &palette);
+                    let Some(tab) = self.tabs.get(self.active) else {
+                        ui.label(
+                            RichText::new("没有打开的文档")
+                                .size(STATUS_FONT_SIZE)
+                                .color(palette.tab_inactive_fg),
+                        );
+                        return;
+                    };
+                    let document = tab.editor.document();
+                    let current_encoding = document.encoding();
+                    let current_eol = document.line_ending();
+                    let (line, col) = tab.editor.caret_line_col();
+                    let location = document
+                        .path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| tab.display_name.clone());
+                    let display_name = tab.display_name.clone();
+                    let line_count = document.line_count();
+                    let len = document.len();
+                    let is_dirty = tab.editor.is_dirty();
+                    let column_active = tab.column.is_some();
+                    let language_id = tab.language_id.clone();
+                    let large_file = len as u64 > self.config.large_file_threshold_bytes;
+                    let language_name = self
+                        .registry
+                        .find(&language_id)
+                        .map(|language| language.name().to_owned())
+                        .unwrap_or_else(|| "纯文本".to_owned());
+                    let status_message = self.status_message.clone();
+                    let tab_width = tab.editor.tab_width().max(1);
+                    let indent_tabs = tab.editor.indent_with_tabs();
+                    let word_wrap = self.config.word_wrap;
+                    let show_whitespace = self.config.show_whitespace;
+                    let column_mode = self.column_mode;
+
+                    status_label(ui, &display_name, palette.fg, STATUS_FONT_SIZE)
+                        .on_hover_text(location);
+                    if is_dirty {
+                        status_label(ui, "● 未保存", palette.dirty, STATUS_FONT_SIZE);
+                    }
+                    if column_active {
+                        status_label(ui, "列选择", palette.accent, STATUS_FONT_SIZE);
+                    }
+                    if large_file {
+                        status_label(
+                            ui,
+                            "大文件模式",
+                            palette.token_color(ferrite_syntax::TokenKind::Constant),
+                            STATUS_FONT_SIZE,
+                        );
+                    }
+                    if !status_message.is_empty() {
+                        status_separator(ui, &palette);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_message)
+                                    .size(STATUS_FONT_SIZE)
+                                    .color(palette.tab_inactive_fg),
+                            )
+                            .truncate(),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "行 {}, 列 {}",
+                                line.saturating_add(1),
+                                col.saturating_add(1)
+                            ))
+                            .size(STATUS_FONT_SIZE)
+                            .color(palette.fg),
+                        );
+                        status_separator(ui, &palette);
+                        ui.menu_button(current_encoding.label(), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for encoding in ENCODINGS {
+                                let selected = encoding == current_encoding;
+                                if menu_choice(ui, &palette, encoding.label(), selected, true)
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                    actions.encoding = Some(encoding);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("更改保存编码");
+                        status_separator(ui, &palette);
+                        ui.menu_button(current_eol.label(), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for line_ending in LINE_ENDINGS {
+                                let selected = line_ending == current_eol;
+                                if menu_choice(
+                                    ui,
+                                    &palette,
+                                    line_ending_label(line_ending),
+                                    selected,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    ui.close_menu();
+                                    actions.line_ending = Some(line_ending);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("更改换行符");
+                        status_separator(ui, &palette);
+                        ui.menu_button(&language_name, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if menu_action(
+                                ui,
+                                &palette,
+                                Some(Icon::Refresh),
+                                "按扩展名自动检测",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                ui.close_menu();
+                                actions.auto_language = true;
+                            }
+                            ui.separator();
+                            let languages: Vec<(String, String)> = self
+                                .registry
+                                .languages()
+                                .iter()
+                                .map(|language| {
+                                    (language.id().to_owned(), language.name().to_owned())
+                                })
+                                .collect();
+                            for (id, name) in languages {
+                                if menu_choice(ui, &palette, &name, id == language_id, true)
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                    actions.language = Some(id);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("选择语言模式");
+                        status_separator(ui, &palette);
+                        let indent_text = if indent_tabs {
+                            format!("缩进: Tab×{tab_width}")
+                        } else {
+                            format!("缩进: {tab_width} 空格")
+                        };
+                        ui.label(
+                            RichText::new(indent_text)
+                                .size(STATUS_FONT_SIZE)
+                                .color(palette.tab_inactive_fg),
+                        )
+                        .on_hover_text(
+                            "当前语言的缩进方式（随文件类型自动适配，可在首选项中修改默认宽度）",
+                        );
+                        status_separator(ui, &palette);
+                        ui.label(
+                            RichText::new(format!("{line_count} 行 · {len} 字符"))
+                                .size(STATUS_FONT_SIZE)
+                                .color(palette.tab_inactive_fg),
+                        );
+                        status_separator(ui, &palette);
+                        if toggle_chip(
+                            ui,
+                            &palette,
+                            "列模式",
+                            column_mode,
+                            "列模式：拖动鼠标选择矩形区域（Alt+拖动始终可用）",
+                        )
+                        .clicked()
+                        {
+                            actions.toggle_column_mode = true;
+                        }
+                        if toggle_chip(
+                            ui,
+                            &palette,
+                            "空白字符",
+                            show_whitespace,
+                            "显示空格、Tab 与行尾标记",
+                        )
+                        .clicked()
+                        {
+                            actions.toggle_whitespace = true;
+                        }
+                        if toggle_chip(ui, &palette, "自动换行", word_wrap, "自动换行显示长行")
+                            .clicked()
+                        {
+                            actions.toggle_word_wrap = true;
+                        }
+                    });
+                });
+            });
+        if let Some(encoding) = actions.encoding {
+            self.set_active_encoding(encoding);
+        }
+        if let Some(line_ending) = actions.line_ending {
+            self.set_active_line_ending(line_ending);
+        }
+        if let Some(language) = actions.language {
+            self.set_active_language(&language);
+        }
+        if actions.auto_language {
+            self.auto_detect_language();
+        }
+        if actions.toggle_word_wrap {
+            self.toggle_word_wrap();
+        }
+        if actions.toggle_whitespace {
+            self.toggle_whitespace();
+        }
+        if actions.toggle_column_mode {
+            self.toggle_column_mode();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Find / replace dialog
+    // ------------------------------------------------------------------
+
+    /// Draws the floating find/replace dialog when open. The tab strip doubles
+    /// as the dialog's title bar and drag handle; the dialog stays inside the
+    /// main window and remembers its position while the app runs.
+    pub(crate) fn show_find_dialog(&mut self, ctx: &egui::Context) {
+        if !self.search.open {
+            return;
+        }
+        let mut close = false;
+        let mut open_hit: Option<usize> = None;
+        let mut open_file_hit: Option<usize> = None;
+        let mut choose_folder = false;
+        let mut run_search = false;
+        let mut run_replace = false;
+        let palette = self.palette;
+        // Resolve the field ids before the widgets run: a focused TextEdit
+        // surrenders focus itself while handling Escape, so the snapshot has to
+        // be taken at the start of the frame.
+        let query_id = egui::Id::new("ferrite_find_query");
+        let replace_id = egui::Id::new("ferrite_replace_field");
+        let dialog_focused = self.search.field_focused;
+        let screen = ctx.screen_rect();
+        let outer_width = FIND_DIALOG_WIDTH + 16.0;
+        let default_pos = pos2(
+            (screen.center().x - outer_width * 0.5).max(screen.left() + 16.0),
+            (screen.top() + 88.0).max(screen.top() + 16.0),
+        );
+        let frame = egui::Frame::none()
+            .fill(palette.chrome_bg)
+            .stroke(Stroke::new(1.0_f32, palette.separator))
+            .rounding(egui::Rounding::same(6.0))
+            .shadow(egui::epaint::Shadow {
+                offset: vec2(0.0, 6.0),
+                blur: 18.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(96),
+            })
+            .inner_margin(egui::Margin::same(8.0));
+        let popup_was_open = ctx.memory(|memory| memory.any_popup_open());
+        let area = egui::Area::new(egui::Id::new("ferrite_find_dialog"))
+            .order(egui::Order::Middle)
+            .movable(true)
+            .default_pos(default_pos)
+            .show(ctx, |ui| {
+                // Swallow clicks on the dialog background so they never reach
+                // the editor underneath; widgets added later still take input.
+                let _background = ui.interact(
+                    ui.max_rect(),
+                    egui::Id::new("ferrite_find_dialog_bg"),
+                    Sense::click(),
+                );
+                frame.show(ui, |ui| {
+                    ui.set_width(FIND_DIALOG_WIDTH);
+                    flat_widgets(ui, &palette);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                    // Tab strip doubling as the dialog title bar.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for tab in FindTab::ALL {
+                            let active = self.search.tab == tab;
+                            if find_tab_button(ui, &palette, tab.label(), active).clicked()
+                                && !active
+                            {
+                                self.search.tab = tab;
+                                self.search.message = None;
+                                if tab == FindTab::FindFiles {
+                                    self.default_find_files_folder();
+                                    self.find_files.message = None;
+                                }
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Self::icon_button(
+                                ui,
+                                &palette,
+                                Icon::Close,
+                                "关闭 (Esc)",
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+
+                    let tab = self.search.tab;
+
+                    // Query row.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        form_label(ui, "查找目标：", &palette);
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.search.query)
+                                .id(query_id)
+                                .desired_width(FIND_FIELD_WIDTH)
+                                .margin(egui::Margin::symmetric(5.0, 2.0))
+                                .hint_text("要查找的文本"),
+                        );
+                        if response.changed() {
+                            self.search.scope = None;
+                            self.search.results.clear();
+                            self.search.results_title = None;
+                            if tab == FindTab::FindFiles {
+                                self.find_files.hits.clear();
+                                self.find_files.errors.clear();
+                                self.find_files.message = None;
+                            }
+                        }
+                        if std::mem::take(&mut self.search.focus_query) {
+                            response.request_focus();
+                        }
+                        if let Some(entry) = history_menu(ui, &palette, &self.search.query_history)
+                        {
+                            self.search.query = entry;
+                            self.search.scope = None;
+                        }
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            match tab {
+                                FindTab::Find | FindTab::Replace => self.find_step(true),
+                                FindTab::Mark => self.mark_all_matches(),
+                                FindTab::FindFiles => run_search = true,
+                            }
+                            response.request_focus();
+                        }
+                    });
+
+                    // Replacement row (replace tab and folder replace).
+                    if matches!(tab, FindTab::Replace | FindTab::FindFiles) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            form_label(ui, "替换为：  ", &palette);
+                            let response = ui.add(
+                                TextEdit::singleline(&mut self.search.replacement)
+                                    .id(replace_id)
+                                    .desired_width(FIND_FIELD_WIDTH)
+                                    .margin(egui::Margin::symmetric(5.0, 2.0))
+                                    .hint_text("替换文本（$1 引用、\\n \\t 等）"),
+                            );
+                            if let Some(entry) =
+                                history_menu(ui, &palette, &self.search.replace_history)
+                            {
+                                self.search.replacement = entry;
+                            }
+                            if tab == FindTab::Replace
+                                && response.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                self.replace_step();
+                                response.request_focus();
+                            }
+                        });
+                    }
+
+                    // Folder row.
+                    if tab == FindTab::FindFiles {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            form_label(ui, "文件夹：  ", &palette);
+                            let folder = self
+                                .find_files
+                                .folder
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "尚未选择".to_owned());
+                            ui.add_sized(
+                                [FIND_FIELD_WIDTH + 22.0, 18.0],
+                                egui::Label::new(
+                                    RichText::new(folder)
+                                        .size(STATUS_FONT_SIZE)
+                                        .color(palette.fg),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+
+                    // Checkbox options.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        check_chip(
+                            ui,
+                            &palette,
+                            "反向查找",
+                            "查找下一个时向文档开头方向查找",
+                            &mut self.search.backward,
+                            true,
+                        );
+                        check_chip(
+                            ui,
+                            &palette,
+                            "全字匹配",
+                            "只匹配完整单词",
+                            &mut self.search.whole_word,
+                            true,
+                        );
+                        check_chip(
+                            ui,
+                            &palette,
+                            "匹配大小写",
+                            "区分大小写",
+                            &mut self.search.case_sensitive,
+                            true,
+                        );
+                        check_chip(
+                            ui,
+                            &palette,
+                            "循环查找",
+                            "到达末尾后从头继续",
+                            &mut self.search.wrap_around,
+                            true,
+                        );
+                        if check_chip(
+                            ui,
+                            &palette,
+                            "选取范围内",
+                            "只在当前选中的文本中查找/替换/计数",
+                            &mut self.search.in_selection,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.search.scope = if self.search.in_selection {
+                                self.active_selection_range()
+                            } else {
+                                None
+                            };
+                            if self.search.in_selection && self.search.scope.is_none() {
+                                self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+                            } else {
+                                self.search.message = None;
+                            }
+                        }
+                    });
+
+                    // Search mode row.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        form_label(ui, "查找模式：", &palette);
+                        for mode in SearchMode::ALL {
+                            let selected = self.search.mode == mode;
+                            let tooltip = match mode {
+                                SearchMode::Normal => "普通：按字面文本查找",
+                                SearchMode::Extended => {
+                                    "扩展：支持 \\n \\r \\t \\0 \\\\ \\xHH \\u{...} 转义"
+                                }
+                                SearchMode::Regex => "正则表达式：支持 $1 / ${name} 替换引用",
+                            };
+                            if radio_chip(ui, &palette, mode.label(), tooltip, selected).clicked()
+                                && !selected
+                            {
+                                self.search.mode = mode;
+                                self.search.scope = None;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        let regex_mode = self.search.mode == SearchMode::Regex;
+                        check_chip(
+                            ui,
+                            &palette,
+                            "匹配新行",
+                            "正则表达式中让 . 匹配换行符",
+                            &mut self.search.match_newline,
+                            regex_mode,
+                        );
+                    });
+
+                    // Action buttons; wraps when the dialog is narrow. Each
+                    // button returns keyboard focus to the field the user is
+                    // most likely to edit next.
+                    let mut refocus: Option<egui::Id> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        match tab {
+                            FindTab::Find => {
+                                if flat_button(ui, &palette, "查找下一个", true, true).clicked()
+                                {
+                                    self.find_step(true);
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                    self.count_matches();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "在当前文件中查找", false, true)
+                                    .clicked()
+                                {
+                                    self.list_matches_in_current();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "查找所有打开文件", false, true)
+                                    .clicked()
+                                {
+                                    self.list_matches_in_open_files();
+                                    refocus = Some(query_id);
+                                }
+                            }
+                            FindTab::Replace => {
+                                if flat_button(ui, &palette, "替换", true, true).clicked() {
+                                    self.replace_step();
+                                    refocus = Some(replace_id);
+                                }
+                                if flat_button(ui, &palette, "全部替换", false, true).clicked()
+                                {
+                                    self.replace_all_matches();
+                                    refocus = Some(replace_id);
+                                }
+                                if flat_button(ui, &palette, "查找下一个", false, true).clicked()
+                                {
+                                    self.find_step(true);
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                    self.count_matches();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "在当前文件中查找", false, true)
+                                    .clicked()
+                                {
+                                    self.list_matches_in_current();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "查找所有打开文件", false, true)
+                                    .clicked()
+                                {
+                                    self.list_matches_in_open_files();
+                                    refocus = Some(query_id);
+                                }
+                            }
+                            FindTab::FindFiles => {
+                                if flat_button(ui, &palette, "在文件中查找", true, true).clicked()
+                                {
+                                    run_search = true;
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "在文件中替换", false, true).clicked()
+                                {
+                                    run_replace = true;
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "选择文件夹…", false, true).clicked()
+                                {
+                                    choose_folder = true;
+                                    refocus = Some(query_id);
+                                }
+                                let has_output = !self.find_files.hits.is_empty()
+                                    || self.find_files.message.is_some()
+                                    || !self.find_files.errors.is_empty();
+                                if flat_button(ui, &palette, "清除结果", false, has_output)
+                                    .clicked()
+                                {
+                                    self.find_files.hits.clear();
+                                    self.find_files.errors.clear();
+                                    self.find_files.message = None;
+                                    refocus = Some(query_id);
+                                }
+                            }
+                            FindTab::Mark => {
+                                if flat_button(ui, &palette, "标记全部", true, true).clicked() {
+                                    self.mark_all_matches();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "清除标记", false, true).clicked()
+                                {
+                                    self.clear_marks();
+                                    refocus = Some(query_id);
+                                }
+                                if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                    self.count_matches();
+                                    refocus = Some(query_id);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(id) = refocus {
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                    }
+
+                    // Status message.
+                    let message = if tab == FindTab::FindFiles {
+                        self.find_files.message.clone()
+                    } else {
+                        self.search.message.clone()
+                    };
+                    if let Some(message) = message {
+                        ui.label(
+                            RichText::new(message)
+                                .size(STATUS_FONT_SIZE)
+                                .color(palette.tab_inactive_fg),
+                        );
+                    }
+                    if tab == FindTab::FindFiles && !self.find_files.errors.is_empty() {
+                        for error in &self.find_files.errors {
+                            ui.label(
+                                RichText::new(error)
+                                    .size(STATUS_FONT_SIZE)
+                                    .color(palette.error),
+                            );
+                        }
+                    }
+
+                    // Result lists.
+                    if tab == FindTab::FindFiles {
+                        if !self.find_files.hits.is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("ferrite_find_files_results")
+                                .max_height(FIND_RESULTS_HEIGHT)
+                                .min_scrolled_height(FIND_RESULTS_HEIGHT)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let file_font = FontId::proportional(STATUS_FONT_SIZE);
+                                    let mut last_path: Option<&Path> = None;
+                                    for (index, hit) in self.find_files.hits.iter().enumerate() {
+                                        if last_path != Some(hit.path.as_path()) {
+                                            last_path = Some(hit.path.as_path());
+                                            let header = hit
+                                                .path
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| hit.path.display().to_string());
+                                            ui.label(
+                                                RichText::new(format!("▾ {header}"))
+                                                    .font(file_font.clone())
+                                                    .strong()
+                                                    .color(palette.accent),
+                                            )
+                                            .on_hover_text(hit.path.display().to_string());
+                                        }
+                                        let label = format!(
+                                            "    第 {} 行，第 {} 列  {}",
+                                            hit.line.saturating_add(1),
+                                            hit.column.saturating_add(1),
+                                            hit.preview
+                                        );
+                                        let response = ui.selectable_label(
+                                            false,
+                                            RichText::new(label)
+                                                .size(STATUS_FONT_SIZE)
+                                                .color(palette.fg),
+                                        );
+                                        if response.clicked() {
+                                            open_file_hit = Some(index);
+                                        }
+                                    }
+                                });
+                        }
+                    } else if !self.search.results.is_empty() {
+                        ui.horizontal(|ui| {
+                            if let Some(title) = &self.search.results_title {
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(STATUS_FONT_SIZE)
+                                        .color(palette.accent),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if flat_button(ui, &palette, "清除结果", false, true).clicked()
+                                {
+                                    self.search.results.clear();
+                                    self.search.results_title = None;
+                                }
+                            });
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("ferrite_search_results")
+                            .max_height(FIND_RESULTS_HEIGHT)
+                            .min_scrolled_height(FIND_RESULTS_HEIGHT)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (index, hit) in self.search.results.iter().enumerate() {
+                                    let name = self
+                                        .tabs
+                                        .iter()
+                                        .find(|tab| tab.id == hit.tab_id)
+                                        .map(|tab| tab.display_name.clone())
+                                        .unwrap_or_default();
+                                    let label = format!(
+                                        "{name}: 第 {} 行，第 {} 列  {}",
+                                        hit.line.saturating_add(1),
+                                        hit.column.saturating_add(1),
+                                        hit.preview
+                                    );
+                                    let response = ui.selectable_label(
+                                        false,
+                                        RichText::new(label)
+                                            .size(STATUS_FONT_SIZE)
+                                            .color(palette.fg),
+                                    );
+                                    if response.clicked() {
+                                        open_hit = Some(index);
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+        let dialog_hovered = area.response.contains_pointer();
+        if ctx.input(|i| i.key_pressed(Key::Escape))
+            && !popup_was_open
+            && (dialog_focused || dialog_hovered)
+        {
+            close = true;
+        }
+        self.search.field_focused = matches!(
+            ctx.memory(|m| m.focused()),
+            Some(id) if id == query_id || id == replace_id
+        );
+        if choose_folder {
+            self.choose_find_files_folder();
+        }
+        if run_search {
+            self.run_find_files();
+        }
+        if run_replace {
+            self.run_replace_files();
+        }
+        if let Some(index) = open_hit {
+            self.select_search_hit(index);
+        }
+        if let Some(index) = open_file_hit {
+            self.open_find_files_hit(index);
+        }
+        if close {
+            self.search.open = false;
+            self.focus_editor = true;
+        }
+        // Dialog actions mutate the editor after the central view has already
+        // been painted this frame; schedule one more frame so marks, matches
+        // and selections show up immediately.
+        if ctx.input(|input| input.pointer.any_click() || input.key_pressed(Key::Enter)) {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Returns the frozen selection scope when "in selection" is active,
+    /// capturing the current selection on first use.
+    fn search_scope(&mut self) -> Option<Range<usize>> {
+        if !self.search.in_selection {
+            return None;
+        }
+        if self.search.scope.is_none() {
+            self.search.scope = self.active_selection_range();
+        }
+        self.search.scope.clone()
+    }
+
+    /// Finds the next (`forward`) or previous match and selects it.
+    pub(crate) fn find_step(&mut self, forward: bool) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        let options = self.search.options();
+        let wrap = self.search.wrap_around;
+        let forward = forward != self.search.backward;
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        let selection = tab.editor.selection();
+        let message = if forward {
+            let from = selection.end().clamp(range.start, range.end);
+            match ferrite_core::find_next_in(
+                tab.editor.document(),
+                &query,
+                &options,
+                from,
+                wrap,
+                range,
+            ) {
+                Ok(Some(found)) => select_match(tab, found.range(), &query),
+                Ok(None) => format!("未找到“{query}”"),
+                Err(err) => format!("查找失败：{}（{}）", err, err.code()),
+            }
+        } else {
+            let before = selection.start().clamp(range.start, range.end);
+            match ferrite_core::find_previous_in(
+                tab.editor.document(),
+                &query,
+                &options,
+                before,
+                wrap,
+                range,
+            ) {
+                Ok(Some(found)) => select_match(tab, found.range(), &query),
+                Ok(None) => format!("未找到“{query}”"),
+                Err(err) => format!("查找失败：{}（{}）", err, err.code()),
+            }
+        };
+        self.search.message = Some(message);
+    }
+
+    /// Counts matches of the current query without selecting anything.
+    pub(crate) fn count_matches(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        let options = self.search.options();
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        let message =
+            match ferrite_core::count_matches_in(tab.editor.document(), &query, &options, range) {
+                Ok(0) => format!("未找到“{query}”"),
+                Ok(count) => format!("“{query}”共找到 {count} 处匹配"),
+                Err(err) => format!("计数失败：{}（{}）", err, err.code()),
+            };
+        self.search.message = Some(message);
+    }
+
+    /// Lists every match of the current query in the active document.
+    pub(crate) fn list_matches_in_current(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        let options = self.search.options();
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        match ferrite_core::find_all_in(tab.editor.document(), &query, &options, range) {
+            Ok(matches) => {
+                let total = matches.len();
+                let truncated = total > MAX_LISTED_HITS;
+                let hits: Vec<SearchHit> = matches
+                    .into_iter()
+                    .take(MAX_LISTED_HITS)
+                    .map(|found| search_hit(tab, found))
+                    .collect();
+                self.search.results_title = Some(if truncated {
+                    format!("当前文件 · 找到 {total} 处匹配（列出前 {} 处）", hits.len())
+                } else {
+                    format!("当前文件 · 找到 {total} 处匹配")
+                });
+                self.search.message = Some(if total == 0 {
+                    format!("未找到“{query}”")
+                } else {
+                    format!("在当前文件中找到 {total} 处匹配")
+                });
+                self.search.results = hits;
+            }
+            Err(err) => {
+                self.search.message = Some(format!("查找失败：{}（{}）", err, err.code()));
+                self.search.results.clear();
+                self.search.results_title = None;
+            }
+        }
+    }
+
+    /// Lists matches of the current query across every open tab.
+    pub(crate) fn list_matches_in_open_files(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        let options = self.search.options();
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut files = 0usize;
+        let mut total = 0usize;
+        let mut failure: Option<String> = None;
+        for tab in &self.tabs {
+            let matches = match ferrite_core::find_all(tab.editor.document(), &query, &options) {
+                Ok(matches) => matches,
+                Err(err) => {
+                    failure = Some(format!("查找失败：{}（{}）", err, err.code()));
+                    break;
+                }
+            };
+            if matches.is_empty() {
+                continue;
+            }
+            files = files.saturating_add(1);
+            total = total.saturating_add(matches.len());
+            for found in matches {
+                if hits.len() >= MAX_LISTED_HITS {
+                    break;
+                }
+                hits.push(search_hit(tab, found));
+            }
+        }
+        if let Some(message) = failure {
+            self.search.message = Some(message);
+            self.search.results.clear();
+            self.search.results_title = None;
+            return;
+        }
+        let truncated = total > hits.len();
+        self.search.results_title = Some(if total == 0 {
+            format!("所有打开的文件 · 未找到“{query}”")
+        } else if truncated {
+            format!(
+                "所有打开的文件 · {files} 个文件 · 找到 {total} 处匹配（列出前 {} 处）",
+                hits.len()
+            )
+        } else {
+            format!("所有打开的文件 · {files} 个文件 · 找到 {total} 处匹配")
+        });
+        self.search.message = Some(if total == 0 {
+            format!("在所有打开的文件中未找到“{query}”")
+        } else {
+            format!("在所有打开的文件中找到 {total} 处匹配（{files} 个文件）")
+        });
+        self.search.results = hits;
+    }
+
+    /// Activates the tab of a listed match and selects its range.
+    pub(crate) fn select_search_hit(&mut self, index: usize) {
+        let Some(hit) = self.search.results.get(index).cloned() else {
+            return;
+        };
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == hit.tab_id) else {
+            return;
+        };
+        self.active = tab_index;
+        self.note_tab_switch();
+        self.focus_editor = true;
+        let tab = &mut self.tabs[tab_index];
+        let len = tab.editor.document().len();
+        let start = hit.range.start.min(len);
+        let end = hit.range.end.min(len);
+        tab.column = None;
+        match tab.editor.select_range(start..end) {
+            Ok(()) => tab.reveal_caret = true,
+            Err(err) => {
+                self.search.message = Some(format!("无法选中匹配：{}（{}）", err, err.code()));
+            }
+        }
+    }
+
+    /// Replaces the currently selected match, or the next match after the
+    /// caret.
+    pub(crate) fn replace_step(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        self.search.remember_replacement();
+        let replacement = self.search.replacement.clone();
+        let options = self.search.options();
+        let wrap = self.search.wrap_around;
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        let from = tab.editor.selection().start().clamp(range.start, range.end);
+        let message = match ferrite_core::replace_next_in(
+            &mut tab.editor,
+            &query,
+            &replacement,
+            &options,
+            from,
+            wrap,
+            range,
+        ) {
+            Ok(Some(found)) => {
+                tab.column = None;
+                tab.reveal_caret = true;
+                let line = tab.editor.document().line_of_offset(found.start);
+                format!("已替换第 {} 行的一处匹配", line.saturating_add(1))
+            }
+            Ok(None) => format!("未找到“{query}”"),
+            Err(err) => format!("替换失败：{}（{}）", err, err.code()),
+        };
+        self.search.message = Some(message);
+    }
+
+    /// Replaces every match of the query as a single undo step.
+    pub(crate) fn replace_all_matches(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        self.search.remember_replacement();
+        let replacement = self.search.replacement.clone();
+        let options = self.search.options();
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        let message = match ferrite_core::replace_all_in(
+            &mut tab.editor,
+            &query,
+            &replacement,
+            &options,
+            range,
+        ) {
+            Ok(report) => {
+                if report.replaced > 0 {
+                    tab.column = None;
+                }
+                format!("已替换 {} 处", report.replaced)
+            }
+            Err(err) => format!("替换失败：{}（{}）", err, err.code()),
+        };
+        self.search.message = Some(message);
+    }
+
+    /// Marks every match of the query in the active document.
+    pub(crate) fn mark_all_matches(&mut self) {
+        let query = self.search.query.clone();
+        if query.is_empty() {
+            self.search.message = Some("请输入要查找的内容".to_owned());
+            return;
+        }
+        self.search.remember_query();
+        let options = self.search.options();
+        let scope = self.search_scope();
+        if self.search.in_selection && scope.is_none() {
+            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let len = tab.editor.document().len();
+        let range = scope.unwrap_or(0..len);
+        match ferrite_core::find_all_in(tab.editor.document(), &query, &options, range) {
+            Ok(matches) => {
+                let count = matches.len();
+                tab.set_marks(matches.into_iter().map(|found| found.range()).collect());
+                self.search.message = Some(if count == 0 {
+                    format!("未找到“{query}”")
+                } else {
+                    format!("已标记 {count} 处匹配")
+                });
+            }
+            Err(err) => {
+                self.search.message = Some(format!("标记失败：{}（{}）", err, err.code()));
+            }
+        }
+    }
+
+    /// Removes all marks from the active document.
+    pub(crate) fn clear_marks(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.clear_marks();
+        self.search.message = Some("已清除标记".to_owned());
+    }
+
+    // ------------------------------------------------------------------
+    // Workspace sidebar
+    // ------------------------------------------------------------------
+
+    /// Draws the folder tree sidebar when enabled.
+    pub(crate) fn show_workspace_sidebar(&mut self, ctx: &egui::Context) {
+        let fill = self.palette.sidebar_bg;
+        let palette = self.palette;
+        let mut pick_folder = false;
+        let mut refresh = false;
+        let mut close_folder = false;
+        let mut open_file: Option<std::path::PathBuf> = None;
+        let mut toggle_dir: Option<std::path::PathBuf> = None;
+
+        egui::SidePanel::left("ferrite_workspace_sidebar")
+            .resizable(true)
+            .default_width(240.0)
+            .min_width(160.0)
+            .max_width(480.0)
+            .frame(panel_frame(fill, 8.0, 6.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("资源管理器")
+                            .strong()
+                            .size(12.0)
+                            .color(palette.fg),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Self::icon_button(ui, &palette, Icon::Close, "关闭文件夹", false, true)
+                            .clicked()
+                        {
+                            close_folder = true;
+                        }
+                        let has_folder = self.config.workspace_folder.is_some();
+                        if Self::icon_button(ui, &palette, Icon::Refresh, "刷新", false, has_folder)
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                        if Self::icon_button(ui, &palette, Icon::Folder, "打开文件夹…", false, true)
+                            .clicked()
+                        {
+                            pick_folder = true;
+                        }
+                    });
+                });
+                ui.separator();
+                let Some(root) = self.workspace.folder().map(Path::to_path_buf) else {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("尚未打开文件夹").weak());
+                    ui.add_space(4.0);
+                    if ui.button("打开文件夹…").clicked() {
+                        pick_folder = true;
+                    }
+                    return;
+                };
+                ui.label(
+                    RichText::new(
+                        root.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| root.display().to_string()),
+                    )
+                    .strong(),
+                )
+                .on_hover_text(root.display().to_string());
+                if let Some(error) = self.workspace.error().map(str::to_owned) {
+                    ui.label(RichText::new(error).color(palette.error).small());
+                }
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                egui::ScrollArea::both()
+                    .id_salt("ferrite_workspace_tree")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.show_workspace_tree(
+                            ui,
+                            &palette,
+                            &root,
+                            0,
+                            &mut open_file,
+                            &mut toggle_dir,
+                        );
+                    });
+            });
+
+        if pick_folder {
+            self.open_folder_dialog();
+        }
+        if refresh {
+            self.refresh_workspace();
+        }
+        if close_folder {
+            self.close_workspace_folder();
+        }
+        if let Some(dir) = toggle_dir {
+            self.workspace.toggle(&dir);
+        }
+        if let Some(path) = open_file {
+            self.open_file(&path);
+        }
+    }
+
+    fn show_workspace_tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        dir: &Path,
+        depth: usize,
+        open_file: &mut Option<std::path::PathBuf>,
+        toggle_dir: &mut Option<std::path::PathBuf>,
+    ) {
+        let entries: Vec<WorkspaceEntry> = self.workspace.entries(dir).to_vec();
+        if entries.is_empty() && depth > 0 {
+            ui.label(
+                RichText::new(format!("{}（空）", " ".repeat(depth * 2)))
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        let depth = depth.min(12);
+        for entry in entries {
+            let response = if entry.is_dir {
+                let expanded = self.workspace.is_expanded(&entry.path);
+                let icon = if expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                tree_row(ui, palette, depth, icon, Icon::Folder, &entry.name, false)
+            } else {
+                let active = self
+                    .active_tab()
+                    .and_then(|tab| tab.editor.document().path())
+                    == Some(entry.path.as_path());
+                tree_row(
+                    ui,
+                    palette,
+                    depth,
+                    Icon::File,
+                    Icon::File,
+                    &entry.name,
+                    active,
+                )
+            };
+            if response.clicked() {
+                if entry.is_dir {
+                    *toggle_dir = Some(entry.path.clone());
+                } else {
+                    *open_file = Some(entry.path.clone());
+                }
+            }
+            let response = response.on_hover_text(entry.path.display().to_string());
+            if response.double_clicked() && !entry.is_dir {
+                *open_file = Some(entry.path.clone());
+            }
+            if entry.is_dir && self.workspace.is_expanded(&entry.path) {
+                self.show_workspace_tree(
+                    ui,
+                    palette,
+                    &entry.path,
+                    depth + 1,
+                    open_file,
+                    toggle_dir,
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Preferences
+    // ------------------------------------------------------------------
+
+    /// Draws the preferences window.
+    pub(crate) fn show_preferences_window(&mut self, ctx: &egui::Context) {
+        if !self.show_preferences {
+            return;
+        }
+        let palette = self.palette;
+        let mut open = self.show_preferences;
+        let mut apply = false;
+        let mut select_tab: Option<PrefTab> = None;
+        egui::Window::new("首选项")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in PrefTab::ALL {
+                        let selected = self.prefs_tab == tab;
+                        if ui
+                            .add(egui::Button::new(tab.label()).selected(selected))
+                            .clicked()
+                        {
+                            select_tab = Some(tab);
+                        }
+                    }
+                });
+                if let Some(tab) = select_tab {
+                    self.prefs_tab = tab;
+                }
+                ui.separator();
+                egui::Grid::new("ferrite_prefs_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| match self.prefs_tab {
+                        PrefTab::General => {
+                            ui.label("启动时恢复上次会话");
+                            ui.checkbox(&mut self.config.restore_session, "");
+                            ui.end_row();
+                            ui.label("大文件阈值");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.large_file_threshold_bytes)
+                                    .speed(1024.0 * 1024.0)
+                                    .range(1024_u64..=(1_u64 << 40))
+                                    .suffix(" 字节"),
+                            );
+                            ui.end_row();
+                            ui.label("语法高亮上限");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.highlight_limit_bytes)
+                                    .speed(1024.0 * 1024.0)
+                                    .range(1024_u64..=(1_u64 << 40))
+                                    .suffix(" 字节"),
+                            );
+                            ui.end_row();
+                            ui.label("工作区文件夹");
+                            let folder = self
+                                .config
+                                .workspace_folder
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "未设置".to_owned());
+                            ui.label(folder);
+                            ui.end_row();
+                        }
+                        PrefTab::Editor => {
+                            ui.label("字体大小");
+                            ui.add(
+                                egui::Slider::new(&mut self.config.font_size, 10.0..=36.0)
+                                    .step_by(1.0)
+                                    .suffix(" px"),
+                            );
+                            ui.end_row();
+                            ui.label("制表符宽度");
+                            ui.add(egui::Slider::new(&mut self.config.tab_width, 1..=8));
+                            ui.end_row();
+                            ui.label("自动换行");
+                            ui.checkbox(&mut self.config.word_wrap, "");
+                            ui.end_row();
+                            ui.label("显示空白字符");
+                            ui.checkbox(&mut self.config.show_whitespace, "");
+                            ui.end_row();
+                            ui.label("显示行号");
+                            ui.checkbox(&mut self.config.show_line_numbers, "");
+                            ui.end_row();
+                            ui.label("高亮当前行");
+                            ui.checkbox(&mut self.config.highlight_current_line, "");
+                            ui.end_row();
+                            ui.label("显示缩进参考线");
+                            ui.checkbox(&mut self.config.show_indent_guides, "");
+                            ui.end_row();
+                            ui.label("括号自动配对");
+                            ui.checkbox(&mut self.config.auto_close_brackets, "");
+                            ui.end_row();
+                            ui.label("语法高亮");
+                            ui.checkbox(&mut self.config.syntax_highlighting, "");
+                            ui.end_row();
+                        }
+                        PrefTab::Appearance => {
+                            ui.label("主题");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut self.config.dark_theme, true, "深色");
+                                ui.radio_value(&mut self.config.dark_theme, false, "浅色");
+                            });
+                            ui.end_row();
+                            ui.label("显示工具栏");
+                            ui.checkbox(&mut self.config.show_toolbar, "");
+                            ui.end_row();
+                            ui.label("显示文件夹侧栏");
+                            ui.checkbox(&mut self.config.show_workspace, "");
+                            ui.end_row();
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("应用").color(Color32::WHITE))
+                                .fill(palette.accent),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        if apply || !open {
+            self.apply_preferences();
+            self.show_preferences = false;
+        } else {
+            self.show_preferences = open;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Command palette
+    // ------------------------------------------------------------------
+
+    /// Draws the command palette window when open.
+    pub(crate) fn show_palette_window(&mut self, ctx: &egui::Context) {
+        if !self.palette_state.open {
+            return;
+        }
+        let entries = self.palette_entries();
+        let needle = self.palette_state.query.trim().to_lowercase();
+        let filtered: Vec<&PaletteEntry> = entries
+            .iter()
+            .filter(|entry| {
+                needle.is_empty()
+                    || entry.title.to_lowercase().contains(&needle)
+                    || entry.id.to_lowercase().contains(&needle)
+                    || entry.category.to_lowercase().contains(&needle)
+            })
+            .collect();
+        if filtered.is_empty() {
+            self.palette_state.selected = 0;
+        } else if self.palette_state.selected >= filtered.len() {
+            self.palette_state.selected = filtered.len().saturating_sub(1);
+        }
+
+        let mut open = self.palette_state.open;
+        let mut close_requested = false;
+        let mut execute: Option<String> = None;
+        egui::Window::new("命令面板")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 80.0))
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                let input_id = egui::Id::new("ferrite_palette_input");
+                let response = ui.add(
+                    TextEdit::singleline(&mut self.palette_state.query)
+                        .id(input_id)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("输入命令名称…"),
+                );
+                if std::mem::take(&mut self.palette_state.focus) {
+                    response.request_focus();
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close_requested = true;
+                }
+                let count = filtered.len();
+                if count > 0 {
+                    let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+                    let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+                    if down {
+                        self.palette_state.selected = (self.palette_state.selected + 1) % count;
+                    }
+                    if up {
+                        self.palette_state.selected =
+                            (self.palette_state.selected + count - 1) % count;
+                    }
+                }
+                let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.weak("没有匹配的命令");
+                        }
+                        for (index, entry) in filtered.iter().enumerate() {
+                            let selected = index == self.palette_state.selected;
+                            let mut label = format!("{}  ·  {}", entry.title, entry.category);
+                            if let Some(shortcut) = &entry.shortcut {
+                                label.push_str(&format!("    [{shortcut}]"));
+                            }
+                            let response = ui.selectable_label(selected, label);
+                            if response.clicked() {
+                                execute = Some(entry.id.clone());
+                            }
+                        }
+                    });
+                if enter {
+                    if let Some(entry) = filtered.get(self.palette_state.selected) {
+                        execute = Some(entry.id.clone());
+                    }
+                }
+            });
+        if !open || close_requested {
+            self.palette_state.open = false;
+            self.focus_editor = true;
+        }
+        if let Some(id) = execute {
+            self.palette_state.open = false;
+            self.focus_editor = true;
+            self.run_command(&id);
+        }
+    }
+
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries: Vec<PaletteEntry> = commands::BUILTIN_COMMANDS
+            .iter()
+            .map(|command| PaletteEntry {
+                id: command.id.to_owned(),
+                title: command.title.to_owned(),
+                category: command.category.to_owned(),
+                shortcut: command.shortcut.map(str::to_owned),
+            })
+            .collect();
+        for command in self.host.registry().iter() {
+            entries.push(PaletteEntry {
+                id: command.id().to_owned(),
+                title: command.title().to_owned(),
+                category: command.category().to_owned(),
+                shortcut: command.shortcut().map(str::to_owned),
+            });
+        }
+        entries
+    }
+
+    // ------------------------------------------------------------------
+    // Go to line
+    // ------------------------------------------------------------------
+
+    /// Draws the go-to-line window when open.
+    pub(crate) fn show_goto_window(&mut self, ctx: &egui::Context) {
+        if !self.goto.open {
+            return;
+        }
+        let palette = self.palette;
+        let mut close = false;
+        egui::Window::new("跳转到行")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 120.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("行号：");
+                    let input_id = egui::Id::new("ferrite_goto_input");
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.goto.input)
+                            .id(input_id)
+                            .desired_width(120.0)
+                            .hint_text("例如 42"),
+                    );
+                    if std::mem::take(&mut self.goto.focus) {
+                        response.request_focus();
+                    }
+                    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.button("跳转").clicked() || enter) && self.goto_perform() {
+                        close = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        close = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+                if let Some(error) = &self.goto.error {
+                    ui.colored_label(palette.error, error);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "当前文档共 {} 行",
+                        self.active_tab()
+                            .map(|tab| tab.editor.document().line_count())
+                            .unwrap_or(0)
+                    ))
+                    .weak(),
+                );
+            });
+        if close {
+            self.goto.open = false;
+            self.focus_editor = true;
+        }
+    }
+
+    /// Applies the go-to-line input; returns `true` when the window can close.
+    fn goto_perform(&mut self) -> bool {
+        let input = self.goto.input.trim().to_owned();
+        let Ok(line) = input.parse::<usize>() else {
+            self.goto.error = Some("请输入有效的行号".to_owned());
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            self.goto.error = Some("没有打开的文档".to_owned());
+            return false;
+        };
+        match tab.editor.go_to_line(line) {
+            Ok(_) => {
+                tab.reveal_caret = true;
+                self.goto.error = None;
+                true
+            }
+            Err(err) => {
+                let count = tab.editor.document().line_count();
+                self.goto.error = Some(format!(
+                    "行号 {} 超出范围（{}，共 {} 行）",
+                    line,
+                    err.code(),
+                    count
+                ));
+                false
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // About, plugin manager, shortcuts
+    // ------------------------------------------------------------------
+
+    /// Draws the about, plugin-manager and shortcut windows.
+    pub(crate) fn show_info_windows(&mut self, ctx: &egui::Context) {
+        let palette = self.palette;
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("关于 Ferrite")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.heading("Ferrite");
+                    ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(4.0);
+                    ui.label("使用 Rust 与 egui/eframe 构建的现代文本编辑器。");
+                    ui.separator();
+                    ui.label("引擎：piece table + mmap 惰性读取 + 增量行索引");
+                    ui.label("高亮：数据驱动的语言定义与增量行级缓存");
+                    ui.label("界面：自绘矢量图标、可换主题、文件夹工作区与多标签页");
+                    ui.label(format!("已注册语言：{} 种", self.registry.len()));
+                    ui.label(format!(
+                        "插件：{} 个，插件命令：{} 条",
+                        self.host.manifests().len(),
+                        self.host.registry().len()
+                    ));
+                    ui.separator();
+                    ui.label("快捷键：Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+Shift+P 命令面板");
+                });
+            self.show_about = open;
+        }
+
+        if self.show_plugins {
+            let mut open = true;
+            let manifests: Vec<String> = self
+                .host
+                .manifests()
+                .iter()
+                .map(|manifest| {
+                    format!(
+                        "{}  v{}  —  {}",
+                        manifest.name, manifest.version, manifest.description
+                    )
+                })
+                .collect();
+            let commands: Vec<String> = self
+                .host
+                .registry()
+                .iter()
+                .map(|command| {
+                    format!(
+                        "{}  [{}]  {}",
+                        command.title(),
+                        command.category(),
+                        command.id()
+                    )
+                })
+                .collect();
+            let errors: Vec<String> = self
+                .host
+                .errors()
+                .iter()
+                .map(|err| format!("{}（{}）", err, err.code()))
+                .collect();
+            let packs: Vec<String> = self
+                .plugin_packs
+                .iter()
+                .map(|pack| {
+                    format!(
+                        "{}  v{}  —  {}",
+                        pack.manifest.name, pack.manifest.version, pack.manifest.description
+                    )
+                })
+                .collect();
+            egui::Window::new("插件管理")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.heading("原生插件");
+                    if manifests.is_empty() {
+                        ui.weak("没有加载原生插件");
+                    }
+                    for line in &manifests {
+                        ui.label(line);
+                    }
+                    ui.separator();
+                    ui.heading("插件命令");
+                    if commands.is_empty() {
+                        ui.weak("没有注册命令");
+                    }
+                    for line in &commands {
+                        ui.label(line);
+                    }
+                    ui.separator();
+                    ui.heading("资源包与语言包");
+                    if packs.is_empty() {
+                        ui.weak(
+                            "未发现资源包（将 plugin.json 与 languages/*.json 放入用户插件目录）",
+                        );
+                    }
+                    for line in &packs {
+                        ui.label(line);
+                    }
+                    if !errors.is_empty() {
+                        ui.separator();
+                        ui.heading("加载错误");
+                        for line in &errors {
+                            ui.colored_label(palette.error, line);
+                        }
+                    }
+                });
+            self.show_plugins = open;
+        }
+
+        if self.show_shortcuts {
+            let mut open = true;
+            egui::Window::new("键盘快捷键")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("ferrite_shortcut_grid")
+                                .num_columns(2)
+                                .spacing([24.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (action, keys) in SHORTCUTS {
+                                        ui.label(*action);
+                                        ui.monospace(*keys);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            self.show_shortcuts = open;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Unsaved-changes confirmation
+    // ------------------------------------------------------------------
+
+    /// Draws the unsaved-changes confirmation dialog.
+    pub(crate) fn show_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_tab else {
+            return;
+        };
+        let name = self
+            .tab_index(id)
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.display_name.clone())
+            .unwrap_or_default();
+        let mut choice: Option<ConfirmChoice> = None;
+        egui::Window::new("未保存的更改")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("“{name}”有未保存的更改，是否保存？"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        choice = Some(ConfirmChoice::Save);
+                    }
+                    if ui.button("不保存").clicked() {
+                        choice = Some(ConfirmChoice::Discard);
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(ConfirmChoice::Cancel);
+                    }
+                });
+            });
+        let ctx = ctx.clone();
+        match choice {
+            Some(ConfirmChoice::Save) => self.confirm_save(&ctx),
+            Some(ConfirmChoice::Discard) => self.confirm_discard(&ctx),
+            Some(ConfirmChoice::Cancel) => self.confirm_cancel(),
+            None => {}
+        }
+    }
+}
+
+/// One entry shown in the command palette.
+struct PaletteEntry {
+    id: String,
+    title: String,
+    category: String,
+    shortcut: Option<String>,
+}
+
+enum ConfirmChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Leading graphic in a drop-down menu row.
+#[derive(Debug, Clone, Copy)]
+enum MenuLeading {
+    /// A vector icon painted in the leading column.
+    Icon(Icon),
+    /// A check mark painted when the entry is the selected one (radio list).
+    Check,
+    /// Nothing in the leading column.
+    None,
+}
+
+/// One row of a drop-down menu, painted by [`menu_row`].
+struct MenuRow<'a> {
+    /// Row label.
+    label: &'a str,
+    /// Right-aligned shortcut hint, if any.
+    shortcut: Option<&'a str>,
+    /// Graphic shown in the leading column.
+    leading: MenuLeading,
+    /// Toggle state for rows that show a trailing check mark; `None` for
+    /// ordinary commands.
+    checked: Option<bool>,
+    /// Whether the entry accepts clicks.
+    enabled: bool,
+}
+
+/// Persistent hover state of a custom submenu row.
+#[derive(Debug, Clone, Copy, Default)]
+struct SubmenuState {
+    /// Whether the submenu popup is currently shown.
+    open: bool,
+    /// Pass number when the submenu was last evaluated.
+    last_pass: u64,
+    /// UI time when the pointer last touched the row or its popup.
+    hovered_at: f64,
+}
+
+/// Seconds a submenu stays open after the pointer leaves both the row and the
+/// popup, so diagonal travel into the popup does not dismiss it.
+const SUBMENU_GRACE_SECONDS: f64 = 0.22;
+
+/// Paints one row of a drop-down menu with vector icon, label, optional
+/// trailing check mark and right-aligned shortcut hint.
+fn menu_row(ui: &mut egui::Ui, palette: &Palette, row: MenuRow<'_>) -> egui::Response {
+    let font = FontId::proportional(MENU_FONT_SIZE);
+    let label_color = if row.enabled {
+        palette.fg
+    } else {
+        palette.gutter_fg
+    };
+    let shortcut_color = if row.enabled {
+        palette.tab_inactive_fg
+    } else {
+        palette.gutter_fg
+    };
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(row.label.to_owned(), font.clone(), label_color);
+    let shortcut_galley = row.shortcut.map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, shortcut_color)
+    });
+    let trailing_check = matches!(row.leading, MenuLeading::Icon(_)) && row.checked.is_some();
+    let shortcut_width = shortcut_galley
+        .as_ref()
+        .map_or(0.0, |galley| galley.size().x);
+    let mut width = MENU_ROW_PAD + MENU_ICON_COLUMN + MENU_LABEL_GAP + label_galley.size().x;
+    if trailing_check {
+        width += MENU_CHECK_GAP + MENU_CHECK_COLUMN;
+    }
+    if shortcut_galley.is_some() {
+        width += MENU_TRAILING_GAP + shortcut_width;
+    }
+    width += MENU_ROW_RIGHT_PAD;
+    let sense = if row.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (_, response) = ui.allocate_exact_size(vec2(width, MENU_ROW_HEIGHT), sense);
+    // Justified menu layouts stretch widgets to the menu width; paint across
+    // the whole allocated rect so hover and right-aligned hints line up.
+    let rect = response.rect;
+    let hovered = row.enabled && response.hovered();
+    let pressed = row.enabled && response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    if pressed {
+        painter.rect_filled(rect, 4.0, palette.pressed_bg);
+    } else if hovered {
+        painter.rect_filled(rect, 4.0, palette.hover_bg);
+    }
+    let icon_center = pos2(
+        rect.left() + MENU_ROW_PAD + MENU_ICON_COLUMN * 0.5,
+        rect.center().y,
+    );
+    let icon_rect = Rect::from_center_size(icon_center, vec2(MENU_ICON_SIZE, MENU_ICON_SIZE));
+    let icon_color = if !row.enabled {
+        palette.gutter_fg
+    } else if hovered {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    match row.leading {
+        MenuLeading::Icon(icon) => paint_icon(painter, icon_rect, icon, icon_color),
+        MenuLeading::Check => {
+            if row.checked == Some(true) {
+                let color = if row.enabled {
+                    palette.accent
+                } else {
+                    palette.gutter_fg
+                };
+                paint_check_mark(
+                    painter,
+                    Rect::from_center_size(icon_center, vec2(12.0, 12.0)),
+                    color,
+                );
+            }
+        }
+        MenuLeading::None => {}
+    }
+    let label_pos = pos2(
+        rect.left() + MENU_ROW_PAD + MENU_ICON_COLUMN + MENU_LABEL_GAP,
+        rect.center().y - label_galley.size().y * 0.5,
+    );
+    painter.galley(label_pos, label_galley, label_color);
+    let mut cursor = rect.right() - MENU_ROW_RIGHT_PAD;
+    if let Some(galley) = shortcut_galley {
+        let pos = pos2(
+            cursor - galley.size().x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, galley, shortcut_color);
+        cursor -= shortcut_width + MENU_TRAILING_GAP;
+    }
+    if trailing_check && row.checked == Some(true) {
+        cursor -= MENU_CHECK_COLUMN;
+        let check_rect = Rect::from_center_size(
+            pos2(cursor + MENU_CHECK_COLUMN * 0.5, rect.center().y),
+            vec2(12.0, 12.0),
+        );
+        paint_check_mark(painter, check_rect, palette.accent);
+    }
+    response
+}
+
+/// Draws one menu entry bound to a built-in command, with its icon.
+fn menu_command(ui: &mut egui::Ui, app: &mut FerriteApp, id: &str) {
+    menu_command_row(ui, app, id, None);
+}
+
+/// Draws one menu entry with a trailing check mark reflecting a toggle state.
+fn menu_toggle(ui: &mut egui::Ui, app: &mut FerriteApp, id: &str, checked: bool) {
+    menu_command_row(ui, app, id, Some(checked));
+}
+
+/// Shared implementation of [`menu_command`] and [`menu_toggle`].
+fn menu_command_row(ui: &mut egui::Ui, app: &mut FerriteApp, id: &str, checked: Option<bool>) {
+    let Some(command) = commands::find_builtin(id) else {
+        return;
+    };
+    let palette = app.palette;
+    let enabled = app.command_enabled(id);
+    let response = menu_row(
+        ui,
+        &palette,
+        MenuRow {
+            label: command.title,
+            shortcut: command.shortcut,
+            leading: MenuLeading::Icon(menu_icon(id)),
+            checked,
+            enabled,
+        },
+    );
+    if enabled && response.clicked() {
+        ui.close_menu();
+        app.run_command(id);
+    }
+}
+
+/// Draws a plain menu row with an optional icon for actions that are not
+/// built-in commands.
+fn menu_action(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    menu_row(
+        ui,
+        palette,
+        MenuRow {
+            label,
+            shortcut: None,
+            leading: icon.map_or(MenuLeading::None, MenuLeading::Icon),
+            checked: None,
+            enabled,
+        },
+    )
+}
+
+/// Draws one entry of a radio-style menu list, with a leading check mark when
+/// `selected` is true.
+fn menu_choice(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    menu_row(
+        ui,
+        palette,
+        MenuRow {
+            label,
+            shortcut: None,
+            leading: MenuLeading::Check,
+            checked: Some(selected),
+            enabled,
+        },
+    )
+}
+
+/// Bounds of the recent-files submenu popup from its latest frame, used to
+/// resolve a press before the parent menu's own close handling runs.
+#[derive(Debug, Clone)]
+struct RecentPopupHit {
+    /// Pass number when the popup was last drawn.
+    last_pass: u64,
+    /// Outer bounds of the popup.
+    rect: Rect,
+    /// Bounds of each recent-file row, in list order.
+    rows: Vec<Rect>,
+}
+
+/// Id under which [`RecentPopupHit`] is stored in egui memory.
+fn recent_popup_hit_id() -> egui::Id {
+    egui::Id::new("ferrite_recent_popup_hit")
+}
+
+/// Draws the recent-files submenu row and its hover popup.
+fn recent_submenu(ui: &mut egui::Ui, app: &mut FerriteApp) {
+    let palette = app.palette;
+    let recent = app.config.recent_files.clone();
+    let id = ui.make_persistent_id("ferrite_recent_submenu");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let now = ui.input(|input| input.time);
+    let mut state = ui
+        .ctx()
+        .data(|data| data.get_temp::<SubmenuState>(id))
+        .unwrap_or_default();
+    // The menu closure only runs while the parent menu is open; a gap in
+    // pass numbers means it was closed (and possibly reopened) meanwhile.
+    if pass > state.last_pass.saturating_add(1) {
+        state.open = false;
+    }
+    state.last_pass = pass;
+    let row = menu_row(
+        ui,
+        &palette,
+        MenuRow {
+            label: "最近打开",
+            shortcut: None,
+            leading: MenuLeading::Icon(Icon::Recent),
+            checked: None,
+            enabled: true,
+        },
+    );
+    let row_hovered = row.hovered();
+    if row_hovered {
+        state.open = true;
+        state.hovered_at = now;
+    }
+    if state.open {
+        let pos = pos2(row.rect.right(), row.rect.top() - 4.0);
+        let mut rows = Vec::with_capacity(recent.len());
+        let area = egui::Area::new(id.with("popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if recent.is_empty() {
+                        menu_action(ui, &palette, None, "暂无记录", false);
+                        return;
+                    }
+                    for path in &recent {
+                        let label = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let response = menu_row(
+                            ui,
+                            &palette,
+                            MenuRow {
+                                label: &label,
+                                shortcut: None,
+                                leading: MenuLeading::Icon(Icon::File),
+                                checked: None,
+                                enabled: true,
+                            },
+                        )
+                        .on_hover_text(path.display().to_string());
+                        rows.push(response.rect);
+                    }
+                });
+            });
+        let popup_rect = area.response.rect;
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                recent_popup_hit_id(),
+                RecentPopupHit {
+                    last_pass: pass,
+                    rect: popup_rect,
+                    rows,
+                },
+            );
+        });
+        // The popup lives on its own foreground layer, so test the raw
+        // pointer position against its rect instead of the menu layer.
+        let popup_hovered = ui.ctx().input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| popup_rect.contains(pos))
+        });
+        if popup_hovered {
+            state.hovered_at = now;
+        }
+        if !row_hovered && !popup_hovered {
+            let remaining = SUBMENU_GRACE_SECONDS - (now - state.hovered_at);
+            if remaining <= 0.0 {
+                state.open = false;
+                // Repaint once more so the popup disappears without waiting
+                // for the next input event.
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(id, state));
+}
+
+/// Opens the recent file under the pointer when the submenu popup is pressed.
+///
+/// The popup is a plain foreground area outside the menu's hit region, so
+/// egui closes the parent menu on the press frame before any row receives a
+/// release; resolving the press up front keeps clicks working.
+fn handle_recent_popup_press(ctx: &egui::Context, app: &mut FerriteApp) {
+    let Some(hit) = ctx.data(|data| data.get_temp::<RecentPopupHit>(recent_popup_hit_id())) else {
+        return;
+    };
+    let pass = ctx.cumulative_pass_nr();
+    if pass > hit.last_pass.saturating_add(1) {
+        return;
+    }
+    let pressed = ctx.input(|input| input.pointer.any_pressed() && input.pointer.primary_down());
+    if !pressed {
+        return;
+    }
+    let Some(pos) = ctx.input(|input| input.pointer.interact_pos()) else {
+        return;
+    };
+    if !hit.rect.contains(pos) {
+        return;
+    }
+    let Some(index) = hit.rows.iter().position(|row| row.contains(pos)) else {
+        return;
+    };
+    if let Some(path) = app.config.recent_files.get(index).cloned() {
+        app.open_file(&path);
+    }
+}
+
+/// Returns the icon shown next to each built-in command in menus.
+fn menu_icon(id: &str) -> Icon {
+    match id {
+        "file.new" => Icon::New,
+        "file.open" => Icon::Open,
+        "file.open_folder" => Icon::Folder,
+        "file.reload" => Icon::Refresh,
+        "file.save" | "file.save_as" => Icon::Save,
+        "file.save_all" => Icon::SaveAll,
+        "file.close_tab" | "file.close_others" | "file.close_all" => Icon::Close,
+        "file.exit" => Icon::Exit,
+        "edit.undo" => Icon::Undo,
+        "edit.redo" => Icon::Redo,
+        "edit.cut" => Icon::Cut,
+        "edit.copy" => Icon::Copy,
+        "edit.paste" => Icon::Paste,
+        "edit.delete" => Icon::Delete,
+        "edit.select_all" => Icon::SelectAll,
+        "edit.duplicate_line" => Icon::DuplicateLine,
+        "edit.delete_line" => Icon::DeleteLine,
+        "edit.move_line_up" => Icon::MoveLineUp,
+        "edit.move_line_down" => Icon::MoveLineDown,
+        "edit.toggle_comment" => Icon::Comment,
+        "edit.toggle_column_mode" => Icon::ColumnMode,
+        "edit.indent" => Icon::Indent,
+        "edit.unindent" => Icon::Unindent,
+        "edit.upper_case" => Icon::UpperCase,
+        "edit.lower_case" => Icon::LowerCase,
+        "edit.trim_trailing_whitespace" => Icon::Eraser,
+        "edit.sort_lines_asc" => Icon::SortAsc,
+        "edit.sort_lines_desc" => Icon::SortDesc,
+        "edit.fold_toggle" => Icon::Fold,
+        "edit.fold_all" => Icon::FoldAll,
+        "edit.unfold_all" => Icon::UnfoldAll,
+        "edit.format_document" => Icon::Format,
+        "edit.minify_document" => Icon::Minify,
+        "edit.find" => Icon::Find,
+        "edit.replace" => Icon::Replace,
+        "edit.goto_line" => Icon::GotoLine,
+        "edit.command_palette" => Icon::Command,
+        "search.find_next" => Icon::FindNext,
+        "search.find_prev" => Icon::FindPrev,
+        "search.find_in_files" => Icon::FindInFiles,
+        "search.count" => Icon::Count,
+        "search.mark_all" => Icon::MarkAll,
+        "search.clear_marks" | "bookmark.clear" => Icon::Eraser,
+        "bookmark.toggle" => Icon::Bookmark,
+        "bookmark.next" => Icon::ArrowDown,
+        "bookmark.previous" => Icon::ArrowUp,
+        "view.toggle_line_numbers" => Icon::LineNumbers,
+        "view.toggle_word_wrap" => Icon::Wrap,
+        "view.toggle_whitespace" => Icon::Whitespace,
+        "view.toggle_highlight" => Icon::Highlight,
+        "view.toggle_current_line" => Icon::CurrentLine,
+        "view.toggle_indent_guides" => Icon::IndentGuides,
+        "view.toggle_toolbar" => Icon::Toolbar,
+        "view.toggle_workspace" => Icon::Sidebar,
+        "view.zoom_in" => Icon::ZoomIn,
+        "view.zoom_out" => Icon::ZoomOut,
+        "view.zoom_reset" => Icon::FontSize,
+        "view.toggle_theme" => Icon::Theme,
+        "view.fullscreen" => Icon::Fullscreen,
+        "settings.preferences" => Icon::Settings,
+        "plugins.manager" => Icon::Plugin,
+        "help.shortcuts" => Icon::Keyboard,
+        "help.about" => Icon::Info,
+        "window.next_tab" => Icon::ChevronRight,
+        "window.prev_tab" => Icon::ChevronLeft,
+        id if id.starts_with("encoding.") || id.starts_with("eol.") => Icon::File,
+        _ => Icon::Command,
+    }
+}
+
+/// Returns the built-in command id switching to `encoding`.
+fn encoding_command(encoding: Encoding) -> Option<&'static str> {
+    match encoding {
+        Encoding::Utf8 => Some("encoding.utf8"),
+        Encoding::Utf8Bom => Some("encoding.utf8_bom"),
+        Encoding::Utf16Le => Some("encoding.utf16le"),
+        Encoding::Utf16Be => Some("encoding.utf16be"),
+        Encoding::Gb18030 => Some("encoding.gb18030"),
+        Encoding::Big5 => Some("encoding.big5"),
+        Encoding::ShiftJis => Some("encoding.shift_jis"),
+        Encoding::EucKr => Some("encoding.euc_kr"),
+        Encoding::Windows1252 => Some("encoding.windows1252"),
+    }
+}
+
+/// Returns a descriptive label for a line ending.
+fn line_ending_label(line_ending: LineEnding) -> &'static str {
+    match line_ending {
+        LineEnding::Lf => "Unix (LF)",
+        LineEnding::CrLf => "Windows (CRLF)",
+        LineEnding::Cr => "Macintosh (CR)",
+    }
+}
+
+/// Paints a thin vertical divider between toolbar groups.
+fn toolbar_separator(ui: &mut egui::Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.center().y - 6.5..=rect.center().y + 6.5,
+        Stroke::new(1.0_f32, palette.separator),
+    );
+}
+
+/// Paints a thin vertical divider between status-bar segments.
+fn status_separator(ui: &mut egui::Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.center().y - 5.0..=rect.center().y + 5.0,
+        Stroke::new(1.0_f32, palette.separator),
+    );
+}
+
+/// Adds a compact label used in the status bar.
+fn status_label(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
+    ui.label(RichText::new(text).size(size).color(color))
+}
+
+/// Switches the current ui scope to flat, borderless controls of compact size.
+///
+/// Used by the menu bar, status bar and inline find panels so their entries
+/// look like flat toolbar items instead of framed buttons.
+fn flat_widgets(ui: &mut egui::Ui, palette: &Palette) {
+    let style = ui.style_mut();
+    style.spacing.button_padding = vec2(5.0, 2.0);
+    style.spacing.interact_size = vec2(8.0, 18.0);
+    style.spacing.item_spacing = vec2(2.0, 0.0);
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::proportional(STATUS_FONT_SIZE),
+    );
+    let widgets = &mut style.visuals.widgets;
+    widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.bg_fill = Color32::TRANSPARENT;
+    widgets.inactive.bg_stroke = Stroke::NONE;
+    widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.tab_inactive_fg);
+    widgets.hovered.weak_bg_fill = palette.hover_bg;
+    widgets.hovered.bg_fill = palette.hover_bg;
+    widgets.hovered.bg_stroke = Stroke::NONE;
+    widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.fg);
+    widgets.active.weak_bg_fill = palette.pressed_bg;
+    widgets.active.bg_fill = palette.pressed_bg;
+    widgets.active.bg_stroke = Stroke::NONE;
+    widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.fg);
+    widgets.open.weak_bg_fill = palette.hover_bg;
+    widgets.open.bg_fill = palette.hover_bg;
+    widgets.open.bg_stroke = Stroke::NONE;
+    widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.fg);
+}
+
+/// Paints a compact flat toggle chip (text with subtle accent fill when on).
+fn toggle_chip(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let font = FontId::proportional(STATUS_FONT_SIZE);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, palette.tab_inactive_fg);
+    let size = vec2(galley.size().x + 10.0, 16.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 3.0, palette.accent_alpha(52));
+    } else if hovered {
+        painter.rect_filled(rect, 3.0, palette.hover_bg);
+    }
+    let color = if active || hovered {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let pos = pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, color);
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Draws a fixed-width caption label used in the find panel form rows.
+fn form_label(ui: &mut egui::Ui, text: &str, palette: &Palette) -> egui::Response {
+    ui.add_sized(
+        [58.0, 18.0],
+        egui::Label::new(
+            RichText::new(text)
+                .size(STATUS_FONT_SIZE)
+                .color(palette.tab_inactive_fg),
+        ),
+    )
+}
+
+/// Draws a flat, compact push button; `primary` fills it with the accent.
+fn flat_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let font = FontId::proportional(STATUS_FONT_SIZE);
+    let text_color = if !enabled {
+        palette.gutter_fg
+    } else if primary {
+        Color32::WHITE
+    } else {
+        palette.fg
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let size = vec2(galley.size().x + 16.0, 18.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    if primary && enabled {
+        let fill = if pressed {
+            palette.accent.gamma_multiply(0.85)
+        } else if hovered {
+            palette.accent.gamma_multiply(1.18)
+        } else {
+            palette.accent
+        };
+        painter.rect_filled(rect, 3.0, fill);
+    } else if enabled && pressed {
+        painter.rect_filled(rect, 3.0, palette.pressed_bg);
+    } else if hovered {
+        painter.rect_filled(rect, 3.0, palette.hover_bg);
+    }
+    let pos = pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, text_color);
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Draws one tab in the find panel's tab strip, with an accent underline
+/// when `active`.
+fn find_tab_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let text_color = if active {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let size = vec2(galley.size().x + 18.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 4.0, palette.tab_active);
+        let underline = Rect::from_min_max(
+            pos2(rect.left() + 5.0, rect.bottom() - 2.0),
+            pos2(rect.right() - 5.0, rect.bottom()),
+        );
+        painter.rect_filled(underline, 1.0, palette.accent);
+    } else if hovered {
+        painter.rect_filled(rect, 4.0, palette.hover_bg);
+    }
+    let pos = pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5 - 0.5,
+    );
+    painter.galley(pos, galley, text_color);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Draws a small drop-down chevron listing previous queries or replacements;
+/// returns the picked entry, if any.
+fn history_menu(ui: &mut egui::Ui, palette: &Palette, entries: &[String]) -> Option<String> {
+    let popup_id = ui.make_persistent_id("ferrite_history_popup");
+    let sense = if entries.is_empty() {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), sense);
+    let open = ui.memory(|memory| memory.is_popup_open(popup_id));
+    let hovered = !entries.is_empty() && response.hovered();
+    let painter = ui.painter();
+    if open {
+        painter.rect_filled(rect, 3.0, palette.pressed_bg);
+    } else if hovered {
+        painter.rect_filled(rect, 3.0, palette.hover_bg);
+    }
+    let color = if entries.is_empty() {
+        palette.gutter_fg
+    } else if open || hovered {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let center = rect.center();
+    let chevron = vec![
+        pos2(center.x - 4.0, center.y - 2.0),
+        pos2(center.x + 4.0, center.y - 2.0),
+        pos2(center.x, center.y + 2.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(chevron, color, Stroke::NONE));
+    let response = response.on_hover_text("历史记录");
+    if entries.is_empty() {
+        return None;
+    }
+    if response.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+    }
+    let mut picked = None;
+    if ui.memory(|memory| memory.is_popup_open(popup_id)) {
+        egui::popup::popup_below_widget(
+            ui,
+            popup_id,
+            &response,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(240.0);
+                flat_widgets(ui, palette);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for entry in entries {
+                    let preview: String = if entry.chars().count() > 70 {
+                        let mut text: String = entry.chars().take(69).collect();
+                        text.push('…');
+                        text
+                    } else {
+                        entry.clone()
+                    };
+                    let label = preview.replace('\n', "↵").replace('\t', "→");
+                    let full = entry.replace('\n', "↵").replace('\t', "→");
+                    if ui
+                        .button(
+                            RichText::new(label)
+                                .size(STATUS_FONT_SIZE)
+                                .color(palette.fg),
+                        )
+                        .on_hover_text(full)
+                        .clicked()
+                    {
+                        picked = Some(entry.clone());
+                        ui.memory_mut(|memory| memory.close_popup());
+                    }
+                }
+            },
+        );
+        if picked.is_none() && ui.input(|input| input.key_pressed(Key::Escape)) {
+            ui.memory_mut(|memory| memory.close_popup());
+        }
+    }
+    picked
+}
+
+/// Paints the small checkbox used by compact option chips.
+fn paint_check(painter: &egui::Painter, rect: Rect, palette: &Palette, value: bool, hovered: bool) {
+    if value {
+        painter.rect_filled(rect, 2.0, palette.accent);
+        let points = vec![
+            pos2(rect.left() + 2.5, rect.center().y + 0.3),
+            pos2(rect.left() + 4.6, rect.bottom() - 3.0),
+            pos2(rect.right() - 2.4, rect.top() + 2.8),
+        ];
+        painter.add(egui::Shape::line(
+            points,
+            Stroke::new(1.5_f32, Color32::WHITE),
+        ));
+    } else {
+        let border = if hovered {
+            palette.tab_inactive_fg
+        } else {
+            palette.gutter_fg
+        };
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border));
+    }
+}
+
+/// Draws a compact checkbox chip bound to a boolean option.
+fn check_chip(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    tooltip: &str,
+    value: &mut bool,
+    enabled: bool,
+) -> egui::Response {
+    let font = FontId::proportional(STATUS_FONT_SIZE);
+    let text_color = if enabled {
+        palette.fg
+    } else {
+        palette.gutter_fg
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let size = vec2(galley.size().x + 26.0, 18.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if enabled && response.clicked() {
+        *value = !*value;
+    }
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 3.0, palette.hover_bg);
+    }
+    let check_rect = Rect::from_min_size(
+        pos2(rect.left() + 5.0, rect.center().y - 5.5),
+        vec2(11.0, 11.0),
+    );
+    paint_check(painter, check_rect, palette, *value, hovered);
+    let pos = pos2(
+        check_rect.right() + 4.0,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, text_color);
+    let response = response.on_hover_text(tooltip);
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Draws a compact radio chip for selecting one of several search modes.
+fn radio_chip(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    tooltip: &str,
+    selected: bool,
+) -> egui::Response {
+    let font = FontId::proportional(STATUS_FONT_SIZE);
+    let text_color = if selected {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let size = vec2(galley.size().x + 26.0, 18.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if (selected || hovered) && !selected {
+        painter.rect_filled(rect, 3.0, palette.hover_bg);
+    }
+    let center = pos2(rect.left() + 10.5, rect.center().y);
+    if selected {
+        painter.circle_stroke(center, 5.0, Stroke::new(1.6_f32, palette.accent));
+        painter.circle_filled(center, 2.3, palette.accent);
+    } else {
+        let border = if hovered {
+            palette.tab_inactive_fg
+        } else {
+            palette.gutter_fg
+        };
+        painter.circle_stroke(center, 5.0, Stroke::new(1.0_f32, border));
+    }
+    let pos = pos2(center.x + 9.0, rect.center().y - galley.size().y * 0.5);
+    painter.galley(pos, galley, text_color);
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Builds a [`SearchHit`] from a raw match in `tab`.
+fn search_hit(tab: &crate::tabs::Tab, found: ferrite_core::SearchMatch) -> SearchHit {
+    let document = tab.editor.document();
+    let (line, column) = document.line_col(found.start).unwrap_or((0, 0));
+    let preview = document
+        .read_line_text(line)
+        .map(|text| make_preview(&text, column))
+        .unwrap_or_default();
+    SearchHit {
+        tab_id: tab.id,
+        line,
+        column,
+        range: found.range(),
+        preview,
+    }
+}
+
+/// Paints one tab and returns its click response plus the close-button rect.
+fn draw_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    dirty: bool,
+    active: bool,
+) -> (egui::Response, Rect) {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font.clone(), palette.tab_fg);
+    let text_width = galley.size().x.min(200.0);
+    let dirty_space = if dirty { 10.0 } else { 0.0 };
+    let width = (10.0 + text_width + dirty_space + 24.0).max(76.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 25.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let fill = if active {
+        palette.tab_active
+    } else if hovered {
+        palette.tab_hover
+    } else {
+        palette.tab_inactive
+    };
+    let rounding = egui::Rounding {
+        nw: 5.0,
+        ne: 5.0,
+        sw: 0.0,
+        se: 0.0,
+    };
+    painter.rect_filled(rect, rounding, fill);
+    if active {
+        let stripe = Rect::from_min_max(
+            pos2(rect.left() + 7.0, rect.top()),
+            pos2(rect.right() - 7.0, rect.top() + 2.0),
+        );
+        painter.rect_filled(stripe, 1.0, palette.accent);
+    }
+    let text_color = if active || hovered {
+        palette.tab_fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let text_pos = pos2(rect.left() + 9.0, rect.center().y);
+    painter.with_clip_rect(rect.shrink2(vec2(2.0, 0.0))).text(
+        text_pos,
+        Align2::LEFT_CENTER,
+        title,
+        font,
+        text_color,
+    );
+    if dirty {
+        let dot_center = pos2(rect.left() + 11.0 + text_width + 3.0, rect.center().y);
+        painter.circle_filled(dot_center, 2.6, palette.dirty);
+    }
+    let close_rect =
+        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(14.0, 14.0));
+    let pointer_over_close = response
+        .hover_pos()
+        .is_some_and(|pos| close_rect.contains(pos) || close_rect.expand(2.0).contains(pos));
+    if pointer_over_close {
+        painter.rect_filled(close_rect, 3.0, palette.hover_bg);
+    }
+    let close_color = if pointer_over_close {
+        palette.fg
+    } else {
+        palette.tab_inactive_fg
+    };
+    let cross = Stroke::new(1.25_f32, close_color);
+    let c = close_rect.center();
+    painter.line_segment([c + vec2(-3.2, -3.2), c + vec2(3.2, 3.2)], cross);
+    painter.line_segment([c + vec2(-3.2, 3.2), c + vec2(3.2, -3.2)], cross);
+    (response, close_rect)
+}
+
+/// Paints one compact row of the workspace tree.
+fn tree_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    depth: usize,
+    icon: Icon,
+    node_icon: Icon,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 21.0), Sense::click());
+    let painter = ui.painter();
+    let hovered = response.hovered();
+    if selected {
+        painter.rect_filled(rect, 4.0, palette.selection);
+    } else if hovered {
+        painter.rect_filled(rect, 4.0, palette.hover_bg);
+    }
+    let indent = (depth as f32).min(12.0) * 11.0;
+    let icon_size = 12.5;
+    let mut x = rect.left() + 4.0 + indent;
+    let icon_rect = Rect::from_center_size(
+        pos2(x + icon_size * 0.5, rect.center().y),
+        vec2(icon_size, icon_size),
+    );
+    paint_icon(painter, icon_rect, icon, palette.tab_inactive_fg);
+    x += icon_size + 4.0;
+    if icon != node_icon {
+        let node_rect = Rect::from_center_size(
+            pos2(x + icon_size * 0.5, rect.center().y),
+            vec2(icon_size, icon_size),
+        );
+        paint_icon(painter, node_rect, node_icon, palette.tab_inactive_fg);
+        x += icon_size + 4.0;
+    }
+    let text_color = if selected || hovered {
+        palette.fg
+    } else {
+        palette.tab_fg
+    };
+    let font = FontId::proportional(12.5);
+    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 2.0, rect.bottom()));
+    painter.with_clip_rect(clip).text(
+        pos2(x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Selects `range` and builds a status message for the find panel.
+fn select_match(tab: &mut crate::tabs::Tab, range: std::ops::Range<usize>, query: &str) -> String {
+    match tab.editor.select_range(range) {
+        Ok(()) => {
+            tab.reveal_caret = true;
+            let (line, col) = tab.editor.caret_line_col();
+            format!(
+                "匹配“{query}”：第 {} 行，第 {} 列",
+                line.saturating_add(1),
+                col.saturating_add(1)
+            )
+        }
+        Err(err) => format!("无法选中匹配项：{}（{}）", err, err.code()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoding_and_line_ending_tables_are_complete() {
+        for encoding in ENCODINGS {
+            let id = encoding_command(encoding).expect("encoding command");
+            assert!(commands::find_builtin(id).is_some(), "{id}");
+        }
+        assert_eq!(LINE_ENDINGS.len(), 3);
+        for ending in LINE_ENDINGS {
+            assert!(!line_ending_label(ending).is_empty());
+        }
+    }
+
+    #[test]
+    fn toolbar_commands_exist_and_states_are_distinct() {
+        for (_, id, tooltip, _) in TOOLBAR {
+            assert!(commands::find_builtin(id).is_some(), "{id}");
+            assert!(!tooltip.is_empty());
+        }
+        let ids: Vec<&str> = TOOLBAR.iter().map(|(_, id, _, _)| *id).collect();
+        let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+        assert_eq!(ids.len(), unique.len());
+    }
+
+    #[test]
+    fn every_builtin_command_has_a_menu_icon() {
+        for command in commands::BUILTIN_COMMANDS {
+            let icon = menu_icon(command.id);
+            if command.id != "edit.command_palette" {
+                assert_ne!(
+                    icon,
+                    Icon::Command,
+                    "{} falls back to the generic menu icon",
+                    command.id
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,46 @@
+name: Bug report / 问题反馈
+description: Report a reproducible bug in Ferrite / 报告一个可以复现的问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: checkboxes
+    attributes:
+      label: Before submitting / 提交前确认
+      options:
+        - label: I tested the latest release or current `main` branch. / 已使用最新版本或当前 `main` 分支复测。
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: Ferrite version / Ferrite 版本
+      placeholder: e.g. v0.1.0 or commit hash
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture / 操作系统与架构
+      placeholder: e.g. Windows 11 x64 (MSVC or GNU build)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Include the file extension, file size, line endings (LF/CRLF) and exact commands or shortcuts used. / 请包含文件扩展名、文件大小、换行符格式（LF/CRLF）和具体操作或快捷键。
+      placeholder: |
+        1. Open ... / 打开 ...
+        2. Click ... / 点击 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior / 期望行为与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or sample snippet / 截图或示例片段
+      description: Do not upload confidential files. Small synthetic snippets are enough. / 请勿上传涉密文件，小段脱敏示例即可。

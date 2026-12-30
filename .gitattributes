@@ -1,0 +1,10 @@
+# Normalize line endings to LF in the repository on all platforms
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.rgba binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
