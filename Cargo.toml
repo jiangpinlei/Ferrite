@@ -28,9 +28,8 @@ authors = ["Ferrite Contributors"]
 description = "A fast, extensible, large-file-friendly text editor written in Rust"
 keywords = ["editor", "notepad", "rust", "text"]
 categories = ["gui", "text-processing"]
-# When publishing to GitHub, add your repository and homepage URLs here, e.g.:
-# repository = "https://github.com/<owner>/ferrite"
-# homepage = "https://github.com/<owner>/ferrite"
+repository = "https://github.com/jiangpinlei/Ferrite"
+homepage = "https://github.com/jiangpinlei/Ferrite"
 
 [workspace.dependencies]
 ferrite-core = { path = "crates/ferrite-core" }
