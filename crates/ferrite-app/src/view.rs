@@ -169,6 +169,11 @@ pub(crate) fn editor_view_id() -> egui::Id {
     egui::Id::new(EDITOR_VIEW_ID)
 }
 
+/// Returns the stable id of the secondary split-pane editor widget.
+pub(crate) fn split_view_id() -> egui::Id {
+    egui::Id::new("ferrite_editor_view_split")
+}
+
 /// One laid-out document line within the viewport.
 struct LineLayout {
     /// Zero-based document line index.
@@ -425,6 +430,11 @@ fn apply_text_event(
     let Some(typed) = text.chars().next() else {
         return;
     };
+    if tab.editor.has_multiple_selections() {
+        record_edit(tab.editor.insert_text(text), status);
+        tab.reveal_caret = true;
+        return;
+    }
     let quote_allowed = match typed {
         '"' => quote_policy.0,
         '\'' => quote_policy.1,
@@ -830,11 +840,110 @@ fn matching_bracket(tab: &Tab) -> Option<(usize, usize)> {
 impl FerriteApp {
     /// Draws and drives the editor view for the active tab.
     pub(crate) fn show_editor_view(&mut self, ui: &mut egui::Ui) {
+        let view_id = editor_view_id();
+        self.show_editor_view_at(ui, self.active, view_id);
+    }
+
+    /// Draws and drives the side-by-side split editor, or falls back to the
+    /// normal single view when split state is stale.
+    pub(crate) fn show_split_views(&mut self, ui: &mut egui::Ui) {
+        let Some(split) = self.split_view.clone() else {
+            self.show_editor_view(ui);
+            return;
+        };
+        let (Some(left_index), Some(right_index)) =
+            (self.tab_index(split.left), self.tab_index(split.right))
+        else {
+            self.show_editor_view(ui);
+            return;
+        };
+        let available = ui.available_size();
+        let gap = 1.0;
+        let left_width = ((available.x - gap) * 0.5).max(1.0);
+        let right_width = (available.x - left_width - gap).max(1.0);
+        let palette = self.palette;
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(left_width, available.y),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.show_editor_view_at(ui, left_index, editor_view_id());
+                },
+            );
+            let (separator, _) = ui.allocate_exact_size(vec2(gap, available.y), Sense::hover());
+            ui.painter().rect_filled(separator, 0.0, palette.separator);
+            ui.allocate_ui_with_layout(
+                vec2(right_width, available.y),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let header_height = 22.0;
+                    let mut selected: Option<u64> = None;
+                    let mut close_split = false;
+                    ui.allocate_ui_with_layout(
+                        vec2(right_width, header_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(6.0);
+                            let right_name = self
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.id == split.right)
+                                .map(|tab| tab.display_name.clone())
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("ferrite_split_right_tab")
+                                .selected_text(right_name)
+                                .width((right_width - 70.0).max(80.0))
+                                .show_ui(ui, |ui| {
+                                    for tab in &self.tabs {
+                                        if ui
+                                            .selectable_label(
+                                                tab.id == split.right,
+                                                &tab.display_name,
+                                            )
+                                            .clicked()
+                                        {
+                                            selected = Some(tab.id);
+                                        }
+                                    }
+                                });
+                            if ui.small_button("✕").on_hover_text("关闭拆分视图").clicked()
+                            {
+                                close_split = true;
+                            }
+                        },
+                    );
+                    if let Some(id) = selected {
+                        if let Some(index) = self.tab_index(id) {
+                            self.active = index;
+                        }
+                        if let Some(state) = self.split_view.as_mut() {
+                            state.right = id;
+                            state.focus_right = true;
+                        }
+                    }
+                    if close_split {
+                        self.split_view = None;
+                    }
+                    self.show_editor_view_at(ui, right_index, split_view_id());
+                },
+            );
+        });
+    }
+
+    /// Draws and drives one editor pane for the tab at `tab_index`.
+    fn show_editor_view_at(&mut self, ui: &mut egui::Ui, tab_index: usize, view_id: egui::Id) {
         let palette = self.palette;
         let tab_width = self.config.tab_width.max(1);
         let show_line_numbers = self.config.show_line_numbers;
         let highlight_enabled = self.config.syntax_highlighting;
         let highlight_limit = self.config.highlight_limit_bytes;
+        // Folding scans the whole document; large-file mode skips it so a
+        // multi-hundred-megabyte file never pays for a full text pass.
+        let folding_limit = self
+            .config
+            .large_file_threshold_bytes
+            .min(crate::folding::FOLD_LIMIT_BYTES);
         let word_wrap = self.config.word_wrap;
         let show_whitespace = self.config.show_whitespace;
         let highlight_current_line = self.config.highlight_current_line;
@@ -844,7 +953,7 @@ impl FerriteApp {
         // so plain text and markup do not sprout paired quotes.
         let active_language_id = self
             .tabs
-            .get(self.active)
+            .get(tab_index)
             .map(|tab| tab.language_id.clone())
             .unwrap_or_default();
         let quote_policy = match self.registry.find(&active_language_id) {
@@ -872,10 +981,9 @@ impl FerriteApp {
         }
         // Interact under the stable editor id so keyboard focus survives
         // across frames (egui drops focus for ids not registered as widgets).
-        let view_id = editor_view_id();
         let response = ui.interact(rect, view_id, Sense::click_and_drag());
 
-        if self.tabs.get(self.active).is_none() {
+        if self.tabs.get(tab_index).is_none() {
             let center = rect.center();
             painter.text(
                 center - vec2(0.0, 16.0),
@@ -955,10 +1063,10 @@ impl FerriteApp {
         let row_height = row_height.max(1.0);
         let number_digit_w = number_digit_w.max(1.0);
 
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
             return;
         };
-        if std::mem::take(&mut self.focus_editor) {
+        if tab_index == self.active && std::mem::take(&mut self.focus_editor) {
             ui.ctx().memory_mut(|m| m.request_focus(view_id));
         }
         let mut status: Option<String> = None;
@@ -1056,6 +1164,7 @@ impl FerriteApp {
                         tab.reveal_caret = true;
                     }
                     egui::Event::Paste(text) if !text.is_empty() => {
+                        tab.pending_clipboard = Some(text.clone());
                         if tab.column.is_some() {
                             if text.contains('\n') {
                                 record_edit(column::delete_selection(tab), &mut status);
@@ -1072,10 +1181,12 @@ impl FerriteApp {
                         if tab.column.is_some() {
                             let text = column::copy_text(tab);
                             if !text.is_empty() {
+                                tab.pending_clipboard = Some(text.clone());
                                 ui.ctx().copy_text(text);
                             }
                         } else if let Some(selected) = tab.editor.selected_text() {
                             if !selected.is_empty() {
+                                tab.pending_clipboard = Some(selected.clone());
                                 ui.ctx().copy_text(selected);
                             }
                         }
@@ -1084,12 +1195,14 @@ impl FerriteApp {
                         if tab.column.is_some() {
                             let text = column::copy_text(tab);
                             if !text.is_empty() {
+                                tab.pending_clipboard = Some(text.clone());
                                 ui.ctx().copy_text(text);
                                 record_edit(column::delete_selection(tab), &mut status);
                                 tab.reveal_caret = true;
                             }
                         } else if let Some(selected) = tab.editor.selected_text() {
                             if !selected.is_empty() {
+                                tab.pending_clipboard = Some(selected.clone());
                                 ui.ctx().copy_text(selected);
                                 record_edit(tab.editor.backspace(), &mut status);
                                 tab.reveal_caret = true;
@@ -1111,6 +1224,16 @@ impl FerriteApp {
                                 | Key::Home
                                 | Key::End
                         );
+                        if *key == Key::Escape
+                            && !modifiers.shift
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && tab.editor.has_multiple_selections()
+                        {
+                            tab.editor.clear_extra_selections();
+                            status = Some("已取消多光标".to_owned());
+                            continue;
+                        }
                         if tab.column.is_some() {
                             if *key == Key::Escape {
                                 tab.column = None;
@@ -1219,7 +1342,7 @@ impl FerriteApp {
         let folding_language = self.registry.find(&tab.language_id);
         let markdown_language = folding_language
             .is_some_and(|language| language.definition().flavor == LanguageFlavor::Markdown);
-        tab.sync_folding(folding_language);
+        tab.sync_folding(folding_language, folding_limit);
         let caret_line_synced = tab.editor.caret_line_col().0;
         if tab.folding.is_hidden(caret_line_synced) {
             tab.folding.unfold_enclosing(caret_line_synced);
@@ -1595,14 +1718,17 @@ impl FerriteApp {
             self.drag_column = None;
         }
 
+        tab.sync_smart_highlight();
         let document = tab.editor.document();
-        let selection = tab.editor.selection();
-        let sel_start = selection.start();
-        let sel_end = selection.end();
-        let caret = tab.editor.caret();
+        let all_selections = tab.editor.selections();
         let caret_line = tab.editor.caret_line_col().0;
         let bracket_pair = if focused { matching_bracket(tab) } else { None };
-        let match_ranges: &[Range<usize>] = &self.match_cache.ranges;
+        let match_ranges: &[Range<usize>] = if tab_index == self.active {
+            &self.match_cache.ranges
+        } else {
+            &[]
+        };
+        let smart_ranges: &[Range<usize>] = &tab.smart_highlight_ranges;
         let marked_ranges: &[Range<usize>] = tab.marks();
         let column_selection = tab.column;
 
@@ -1626,6 +1752,13 @@ impl FerriteApp {
         let painter_text = painter.with_clip_rect(text_rect);
         let painter_gutter =
             painter.with_clip_rect(Rect::from_min_max(rect.min, pos2(gutter_right, rect.max.y)));
+        let smart_accent = palette.accent;
+        let smart_highlight_bg = Color32::from_rgba_unmultiplied(
+            smart_accent.r(),
+            smart_accent.g(),
+            smart_accent.b(),
+            58,
+        );
 
         // Gutter background.
         painter.rect_filled(
@@ -1720,6 +1853,33 @@ impl FerriteApp {
                 }
             }
 
+            if !smart_ranges.is_empty() && line_end > line_start {
+                let start_idx = smart_ranges.partition_point(|r| r.end <= line_start);
+                for range in &smart_ranges[start_idx..] {
+                    if range.start >= line_end {
+                        break;
+                    }
+                    let from_rel = range.start.max(line_start) - line_start;
+                    let to_rel = range.end.min(line_end).saturating_sub(line_start);
+                    let to_end = range.end > line_end;
+                    let from_disp = orig_to_display(display_line, from_rel, tab_width);
+                    let to_disp = orig_to_display(display_line, to_rel, tab_width);
+                    let from_char = bytes_to_chars(galley_text, from_disp);
+                    let to_char = if to_end {
+                        usize::MAX
+                    } else {
+                        bytes_to_chars(galley_text, to_disp)
+                    };
+                    for mark in row_rects(galley, from_char, to_char, to_end) {
+                        painter_text.rect_filled(
+                            mark.translate(vec2(text_x, top)),
+                            1.0,
+                            smart_highlight_bg,
+                        );
+                    }
+                }
+            }
+
             if !match_ranges.is_empty() && line_end > line_start {
                 let start_idx = match_ranges.partition_point(|r| r.end <= line_start);
                 for range in &match_ranges[start_idx..] {
@@ -1774,7 +1934,15 @@ impl FerriteApp {
                 }
             }
 
-            if !selection.is_empty() && sel_end > line_start && sel_start <= line_end {
+            for active_selection in &all_selections {
+                if active_selection.is_empty() {
+                    continue;
+                }
+                let sel_start = active_selection.start();
+                let sel_end = active_selection.end();
+                if sel_end <= line_start || sel_start > line_end {
+                    continue;
+                }
                 let from_rel = sel_start.saturating_sub(line_start).min(line_len);
                 let to_rel = sel_end.saturating_sub(line_start).min(line_len);
                 let to_end = sel_end > line_end;
@@ -1903,24 +2071,34 @@ impl FerriteApp {
                         painter_text.rect_filled(caret_rect, 0.0, palette.caret);
                     }
                 }
-            } else if let Some(layout) = layouts.iter().find(|layout| layout.line == caret_line) {
-                if let Some(display_line) = tab.highlight.line(caret_line) {
-                    if let Ok(content) = document.line_content_range(caret_line) {
-                        let within = caret.saturating_sub(content.start);
-                        let caret_rect = caret_rect_for(
-                            &layout.galley,
-                            display_line,
-                            text_x,
-                            layout.top,
-                            row_height,
-                            within,
-                            tab_width,
-                        );
-                        if caret_rect.min.x >= text_rect.left() - 1.0
-                            && caret_rect.min.x <= rect.right()
-                        {
-                            painter_text.rect_filled(caret_rect, 0.0, palette.caret);
-                        }
+            } else {
+                for active_selection in &all_selections {
+                    let caret = active_selection.head;
+                    let caret_line = document.line_of_offset(caret);
+                    let Some(layout) = layouts.iter().find(|layout| layout.line == caret_line)
+                    else {
+                        continue;
+                    };
+                    let Some(display_line) = tab.highlight.line(caret_line) else {
+                        continue;
+                    };
+                    let Ok(content) = document.line_content_range(caret_line) else {
+                        continue;
+                    };
+                    let within = caret.saturating_sub(content.start);
+                    let caret_rect = caret_rect_for(
+                        &layout.galley,
+                        display_line,
+                        text_x,
+                        layout.top,
+                        row_height,
+                        within,
+                        tab_width,
+                    );
+                    if caret_rect.min.x >= text_rect.left() - 1.0
+                        && caret_rect.min.x <= rect.right()
+                    {
+                        painter_text.rect_filled(caret_rect, 0.0, palette.caret);
                     }
                 }
             }

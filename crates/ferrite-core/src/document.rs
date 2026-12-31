@@ -12,12 +12,17 @@ use crate::encoding::{decode, encode_chunk, Encoding};
 use crate::error::{FerriteError, Result};
 use crate::line_ending::LineEnding;
 use crate::line_index::LineIndex;
-use crate::source::MappedFile;
+use crate::source::{MappedFile, PagedFile};
 
 /// Number of leading bytes inspected when guessing the dominant line ending.
 const EOL_PROBE_BYTES: usize = 64 * 1024;
 /// Buffer size used while streaming saves.
 const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// UTF-8 validation chunk size for lazily paged files.
+const VALIDATE_CHUNK_BYTES: usize = 1024 * 1024;
+/// Files at or above this size use on-demand paged reads instead of a live
+/// whole-file mapping. Matches the default large-file threshold in the app.
+pub const DEFAULT_PAGED_FILE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -97,6 +102,22 @@ impl Document {
     /// # Ok::<(), ferrite_core::FerriteError>(())
     /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_threshold(path, DEFAULT_PAGED_FILE_THRESHOLD_BYTES)
+    }
+
+    /// Opens a file, using on-demand paged reads for files at or above
+    /// `paged_threshold` bytes.
+    ///
+    /// Large UTF-8 files (with or without a UTF-8 BOM) never copy the whole
+    /// file into the heap: content is validated and accessed in bounded
+    /// chunks. Smaller files keep the zero-copy memory map. A large legacy or
+    /// UTF-16 file falls back to the decoding path because its text must be
+    /// transcoded before editing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FerriteError::Io`] if the file cannot be opened or read.
+    pub fn open_with_threshold(path: impl AsRef<Path>, paged_threshold: u64) -> Result<Self> {
         let path = path.as_ref();
         let file_len = fs::metadata(path)?.len();
         let len = usize::try_from(file_len).map_err(|_| {
@@ -114,6 +135,12 @@ impl Document {
                 line_ending: LineEnding::native(),
                 decode_had_errors: false,
             });
+        }
+
+        if paged_threshold > 0 && file_len >= paged_threshold {
+            if let Some(doc) = Self::try_open_paged(path, len)? {
+                return Ok(doc);
+            }
         }
 
         let Some(probe_map) = MappedFile::open(path, 0, len)? else {
@@ -158,14 +185,60 @@ impl Document {
                 .get(..probe_len.min(encoded.text.len()))
                 .unwrap_or(&[]),
         );
+        let buffer = PieceTable::from_text(&encoded.text);
+        let line_index = LineIndex::build(&buffer).unwrap_or_default();
         Ok(Self {
-            buffer: PieceTable::from_text(&encoded.text),
-            line_index: LineIndex::build(&PieceTable::from_text(&encoded.text)).unwrap_or_default(),
+            buffer,
+            line_index,
             path: Some(path.to_path_buf()),
             encoding,
             line_ending: eol,
             decode_had_errors: encoded.had_errors,
         })
+    }
+
+    /// Attempts to open a large UTF-8 file through bounded paged reads.
+    ///
+    /// Returns `Ok(None)` when the file is not UTF-8 (UTF-16 BOM or invalid
+    /// UTF-8) so the caller can use the decoding fallback.
+    fn try_open_paged(path: &Path, len: usize) -> Result<Option<Self>> {
+        let Some(paged) = PagedFile::open(path, 0, len)? else {
+            return Ok(None);
+        };
+        let mut prefix = [0u8; 3];
+        let prefix_len = len.min(prefix.len());
+        paged.read_into(0, &mut prefix[..prefix_len])?;
+        let (encoding, offset) = if prefix[..prefix_len].starts_with(&[0xEF, 0xBB, 0xBF]) {
+            (Encoding::Utf8Bom, 3)
+        } else if prefix[..prefix_len].starts_with(&[0xFF, 0xFE])
+            || prefix[..prefix_len].starts_with(&[0xFE, 0xFF])
+        {
+            // UTF-16 must be transcoded; let the regular decoding path handle it.
+            return Ok(None);
+        } else {
+            (Encoding::Utf8, 0)
+        };
+        if !validate_paged_utf8(&paged, offset, len - offset)? {
+            return Ok(None);
+        }
+        drop(paged);
+        let Some(paged) = PagedFile::open(path, offset, len - offset)? else {
+            return Ok(None);
+        };
+        let buffer = PieceTable::from_paged(paged);
+        let line_index = LineIndex::build(&buffer)?;
+        let probe_end = buffer.len().min(EOL_PROBE_BYTES);
+        let mut probe = Vec::with_capacity(probe_end);
+        buffer.for_each_chunk(0..probe_end, |chunk| probe.extend_from_slice(chunk))?;
+        let line_ending = LineEnding::detect(&probe);
+        Ok(Some(Self {
+            buffer,
+            line_index,
+            path: Some(path.to_path_buf()),
+            encoding,
+            line_ending,
+            decode_had_errors: false,
+        }))
     }
 
     /// Creates a document by detecting the encoding of raw bytes.
@@ -295,16 +368,33 @@ impl Document {
         self.decode_had_errors
     }
 
-    /// Returns `true` when the original content is memory-mapped from disk.
+    /// Returns `true` when the document is backed by the original file on
+    /// disk (either through a live memory map or through on-demand paged reads).
     #[must_use]
     pub fn is_file_backed(&self) -> bool {
         self.buffer.is_file_backed()
     }
 
+    /// Returns `true` when the document is backed by a live memory map.
+    #[must_use]
+    pub fn is_memory_mapped(&self) -> bool {
+        self.buffer.is_mapped()
+    }
+
+    /// Releases the live file mapping while preserving the document contents.
+    ///
+    /// On Windows an open memory map blocks renaming, moving or deleting the
+    /// backing file. Explorer file operations call this before retrying so
+    /// open tabs do not need to be closed first. On other platforms this is a
+    /// no-op because renaming or unlinking a mapped file is allowed.
+    pub fn release_file_mapping(&mut self) {
+        self.buffer.detach_from_file();
+    }
+
     /// Returns `true` when the original content is mapped and no edits exist yet.
     #[must_use]
     pub fn is_pristine_mapped(&self) -> bool {
-        self.buffer.is_file_backed() && self.buffer.as_contiguous().is_some()
+        self.buffer.is_mapped() && self.buffer.as_contiguous().is_some()
     }
 
     /// Number of pieces currently held by the piece table (diagnostics).
@@ -364,6 +454,29 @@ impl Document {
         String::from_utf8(bytes).map_err(|err| FerriteError::InvalidUtf8 {
             offset: err.utf8_error().valid_up_to(),
         })
+    }
+
+    /// Streams the document's UTF-8 bytes to `writer` in bounded chunks.
+    ///
+    /// Unlike [`Document::text`] this never allocates a full-size copy, so it
+    /// is suitable for backups and exports of very large documents.
+    ///
+    /// # Errors
+    ///
+    /// Propagates write errors and internal buffer errors.
+    pub fn write_all_bytes<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let mut failure: Option<std::io::Error> = None;
+        self.buffer.for_each_chunk(0..self.len(), |chunk| {
+            if failure.is_none() {
+                if let Err(err) = writer.write_all(chunk) {
+                    failure = Some(err);
+                }
+            }
+        })?;
+        if let Some(err) = failure {
+            return Err(FerriteError::Io(err));
+        }
+        Ok(())
     }
 
     /// Returns the byte range of `line` excluding its terminator.
@@ -546,9 +659,15 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// Returns [`FerriteError::Io`] for filesystem failures.
+    /// Returns [`FerriteError::Io`] for filesystem failures and
+    /// [`FerriteError::Unencodable`] when the selected legacy encoding cannot
+    /// represent the document.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
+        // The destination may be the still-mapped source file (for example,
+        // Save As choosing the same name on Windows), so release the map before
+        // the atomic rename just like `save` does.
+        self.buffer.detach_from_file();
         self.save_to_target(path)?;
         self.path = Some(path.to_path_buf());
         Ok(())
@@ -573,6 +692,16 @@ impl Document {
             remove_temp_file(&temp_path);
             return Err(err);
         }
+        // Keep the original file's permission bits (notably the executable bit
+        // of scripts on Unix) instead of replacing it with a fresh mode.
+        if let Ok(metadata) = fs::metadata(path) {
+            if let Err(err) = fs::set_permissions(&temp_path, metadata.permissions()) {
+                log::warn!(
+                    "failed to preserve permissions for {}: {err}",
+                    path.display()
+                );
+            }
+        }
         if let Err(err) = fs::rename(&temp_path, path) {
             remove_temp_file(&temp_path);
             return Err(FerriteError::Io(err));
@@ -591,6 +720,8 @@ impl Document {
             writer.write_all(bom)?;
         }
         let mut scratch = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut encoded_offset = 0usize;
         let mut failure: Option<FerriteError> = None;
         self.buffer.for_each_chunk(0..self.len(), |chunk| {
             if failure.is_some() {
@@ -599,15 +730,48 @@ impl Document {
             let result = if self.encoding.is_utf8() {
                 writer.write_all(chunk).map_err(FerriteError::from)
             } else {
-                match std::str::from_utf8(chunk) {
+                // Chunks from a paged source can split a multi-byte UTF-8
+                // sequence, so carry the incomplete tail into the next chunk.
+                pending.extend_from_slice(chunk);
+                let mut step_error: Option<FerriteError> = None;
+                match std::str::from_utf8(&pending) {
                     Ok(text) => {
-                        scratch.clear();
-                        encode_chunk(&mut scratch, text, self.encoding);
-                        writer.write_all(&scratch).map_err(FerriteError::from)
+                        let result =
+                            write_encoded_text(text, &mut scratch, &mut writer, self.encoding);
+                        encoded_offset += text.len();
+                        if let Err(err) = result {
+                            step_error = Some(err);
+                        }
+                        pending.clear();
                     }
-                    Err(err) => Err(FerriteError::InvalidUtf8 {
-                        offset: err.valid_up_to(),
-                    }),
+                    Err(err) => {
+                        let valid = err.valid_up_to();
+                        if err.error_len().is_some() {
+                            step_error = Some(FerriteError::InvalidUtf8 {
+                                offset: encoded_offset + valid,
+                            });
+                        } else {
+                            if valid > 0 {
+                                let text = std::str::from_utf8(&pending[..valid])
+                                    .expect("prefix validated by from_utf8");
+                                if let Err(err) = write_encoded_text(
+                                    text,
+                                    &mut scratch,
+                                    &mut writer,
+                                    self.encoding,
+                                ) {
+                                    step_error = Some(err);
+                                }
+                                encoded_offset += valid;
+                                pending.copy_within(valid.., 0);
+                                pending.truncate(pending.len() - valid);
+                            }
+                        }
+                    }
+                }
+                match step_error {
+                    Some(err) => Err(err),
+                    None => Ok(()),
                 }
             };
             if let Err(err) = result {
@@ -616,6 +780,11 @@ impl Document {
         })?;
         if let Some(err) = failure {
             return Err(err);
+        }
+        if !pending.is_empty() {
+            return Err(FerriteError::InvalidUtf8 {
+                offset: encoded_offset,
+            });
         }
         writer.flush()?;
         let file = writer
@@ -626,12 +795,65 @@ impl Document {
     }
 }
 
+fn write_encoded_text<W: Write>(
+    text: &str,
+    scratch: &mut Vec<u8>,
+    writer: &mut W,
+    encoding: Encoding,
+) -> Result<()> {
+    scratch.clear();
+    encode_chunk(scratch, text, encoding)?;
+    writer.write_all(scratch).map_err(FerriteError::from)
+}
+
 fn remove_temp_file(path: &Path) {
     if let Err(err) = fs::remove_file(path) {
         if err.kind() != std::io::ErrorKind::NotFound {
             log::warn!("failed to remove temporary file {}: {err}", path.display());
         }
     }
+}
+
+/// Validates `offset..offset + len` of a paged file as UTF-8 without loading
+/// it all into memory. Incomplete multi-byte sequences are carried across
+/// chunk boundaries.
+fn validate_paged_utf8(file: &PagedFile, offset: usize, len: usize) -> Result<bool> {
+    if len == 0 {
+        return Ok(true);
+    }
+    let mut buffer = vec![0u8; VALIDATE_CHUNK_BYTES.saturating_add(4)];
+    let mut carry = 0usize;
+    let mut done = 0usize;
+    while done < len {
+        let take = (len - done).min(VALIDATE_CHUNK_BYTES);
+        file.read_into(
+            offset.saturating_add(done),
+            &mut buffer[carry..carry + take],
+        )?;
+        let total = carry + take;
+        match std::str::from_utf8(&buffer[..total]) {
+            Ok(_) => {
+                carry = 0;
+                done += take;
+            }
+            Err(err) => {
+                if err.error_len().is_some() {
+                    return Ok(false);
+                }
+                let valid = err.valid_up_to();
+                let remaining = total - valid;
+                if remaining > 3 {
+                    return Ok(false);
+                }
+                if valid > 0 {
+                    buffer.copy_within(valid..total, 0);
+                }
+                carry = remaining;
+                done += take;
+            }
+        }
+    }
+    Ok(carry == 0)
 }
 
 impl Default for Document {

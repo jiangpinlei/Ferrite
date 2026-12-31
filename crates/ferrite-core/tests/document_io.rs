@@ -128,7 +128,7 @@ fn utf16le_roundtrips_through_open_edit_save() {
     let path = dir.file("wide.txt");
     write(
         &path,
-        &encode_text("Ferrite 你好\r\nsecond", Encoding::Utf16Le),
+        &encode_text("Ferrite 你好\r\nsecond", Encoding::Utf16Le).expect("encode"),
     );
 
     let mut editor = Editor::open(&path).expect("open");
@@ -155,7 +155,10 @@ fn utf16le_roundtrips_through_open_edit_save() {
 fn utf16be_without_roundtrip_error() {
     let dir = TempDir::new("utf16be");
     let path = dir.file("wide-be.txt");
-    write(&path, &encode_text("BE text", Encoding::Utf16Be));
+    write(
+        &path,
+        &encode_text("BE text", Encoding::Utf16Be).expect("encode"),
+    );
     let doc = Document::open(&path).expect("open");
     assert_eq!(doc.encoding(), Encoding::Utf16Be);
     assert_eq!(doc.text().expect("text"), "BE text");
@@ -166,7 +169,7 @@ fn legacy_gb18030_file_opens_and_saves_back() {
     let dir = TempDir::new("gb18030");
     let path = dir.file("legacy.txt");
     let sample = "中文编码测试，Ferrite 文本编辑器。\n".repeat(40);
-    let raw = encode_text(&sample, Encoding::Gb18030);
+    let raw = encode_text(&sample, Encoding::Gb18030).expect("encode");
     write(&path, &raw);
 
     let mut editor = Editor::open(&path).expect("open");
@@ -230,4 +233,144 @@ fn new_document_defaults_and_line_count() {
     assert_eq!(doc.encoding(), Encoding::Utf8);
     assert_eq!(doc.read_line_text(0).expect("line"), "");
     assert!(doc.contiguous_bytes().is_some());
+}
+
+#[test]
+fn paged_mode_opens_edits_and_saves_large_utf8() {
+    let dir = TempDir::new("paged-edit");
+    let path = dir.file("huge.txt");
+    let original = "第一行 mixed text\r\n第二行 with more\r\n".repeat(4_000);
+    write(&path, original.as_bytes());
+
+    let mut editor = Editor::open_with_threshold(&path, 1).expect("paged open");
+    let doc = editor.document();
+    assert!(doc.is_file_backed());
+    assert!(!doc.is_memory_mapped());
+    assert!(!doc.is_pristine_mapped());
+    assert!(doc.contiguous_bytes().is_none());
+    assert_eq!(doc.encoding(), Encoding::Utf8);
+    assert_eq!(doc.line_ending(), LineEnding::CrLf);
+    assert_eq!(doc.line_count(), 8_001);
+    assert_eq!(doc.read_line_text(0).expect("line"), "第一行 mixed text");
+    assert_eq!(doc.text().expect("full text"), original);
+
+    // Streaming export must match the in-memory text exactly.
+    let mut exported = Vec::new();
+    doc.write_all_bytes(&mut exported).expect("stream export");
+    assert_eq!(exported, original.as_bytes());
+
+    editor.move_caret(Motion::DocStart, false);
+    editor.insert_text("// 头部\n").expect("insert");
+    assert!(editor.is_dirty());
+    editor.save().expect("save paged document");
+    assert!(!editor.is_dirty());
+    let expected = format!("// 头部\n{original}");
+    assert_eq!(fs::read_to_string(&path).expect("read saved"), expected);
+    assert_eq!(editor.document().text().expect("text"), expected);
+
+    editor.undo().expect("undo");
+    assert_eq!(editor.document().text().expect("text"), original);
+
+    let other = dir.file("copy.txt");
+    editor.save_as(&other).expect("save as");
+    assert_eq!(fs::read_to_string(&other).expect("read copy"), original);
+}
+
+#[test]
+fn paged_mode_preserves_utf8_bom() {
+    let dir = TempDir::new("paged-bom");
+    let path = dir.file("bom.txt");
+    let body = "bom body 内容\n".repeat(500);
+    let mut raw = vec![0xEF, 0xBB, 0xBF];
+    raw.extend_from_slice(body.as_bytes());
+    write(&path, &raw);
+
+    let mut editor = Editor::open_with_threshold(&path, 1).expect("paged bom open");
+    assert_eq!(editor.document().encoding(), Encoding::Utf8Bom);
+    assert!(!editor.document().is_pristine_mapped());
+    assert_eq!(editor.document().text().expect("text"), body);
+    editor.move_caret(Motion::DocEnd, false);
+    editor.insert_text("!").expect("insert");
+    editor.save().expect("save");
+    drop(editor);
+
+    let saved = fs::read(&path).expect("read");
+    assert!(saved.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert_eq!(&saved[3..], format!("{body}!").as_bytes());
+}
+
+#[test]
+fn paged_utf8_validation_carries_sequences_across_chunks() {
+    let dir = TempDir::new("paged-boundary");
+    let path = dir.file("boundary.txt");
+    // Put a 3-byte character so that it straddles the 1 MiB validation chunk.
+    let prefix = "a".repeat(1024 * 1024 - 1);
+    let content = format!("{prefix}中尾\nsecond line");
+    write(&path, content.as_bytes());
+
+    let doc = Document::open_with_threshold(&path, 1).expect("paged open");
+    assert!(!doc.is_pristine_mapped());
+    assert_eq!(doc.text().expect("text"), content);
+    assert_eq!(doc.line_count(), 2);
+}
+
+#[test]
+fn paged_mode_falls_back_for_large_non_utf8_files() {
+    let dir = TempDir::new("paged-legacy");
+    let path = dir.file("legacy.txt");
+    let mut bytes = b"plain ascii prefix ".to_vec();
+    bytes.extend(std::iter::repeat(b'x').take(4_000));
+    bytes.extend_from_slice(&[0xFF, b'\n', b't', b'a', b'i', b'l']);
+    write(&path, &bytes);
+
+    let doc = Document::open_with_threshold(&path, 1).expect("fallback open");
+    assert!(!doc.is_file_backed());
+    assert!(doc.text().expect("text").contains("plain ascii prefix"));
+}
+
+#[test]
+fn paged_mode_falls_back_for_large_utf16_files() {
+    let dir = TempDir::new("paged-utf16");
+    let path = dir.file("wide.txt");
+    let text = "UTF-16 大文件内容\n".repeat(200);
+    let raw = encode_text(&text, Encoding::Utf16Le).expect("encode");
+    write(&path, &raw);
+
+    let doc = Document::open_with_threshold(&path, 1).expect("fallback open");
+    assert_eq!(doc.encoding(), Encoding::Utf16Le);
+    assert!(!doc.is_file_backed());
+    assert_eq!(doc.text().expect("text"), text);
+}
+
+#[test]
+fn paged_save_converts_encoding_across_chunk_boundaries() {
+    let dir = TempDir::new("paged-encoding");
+    let path = dir.file("boundary.txt");
+    // A 3-byte character straddles the 256 KiB paged read chunk.
+    let prefix = "a".repeat(256 * 1024 - 1);
+    let content = format!("{prefix}中文\nsecond line");
+    write(&path, content.as_bytes());
+
+    let mut editor = Editor::open_with_threshold(&path, 1).expect("paged open");
+    editor.set_encoding(Encoding::Gb18030);
+    editor.save().expect("save as GB18030");
+    drop(editor);
+
+    let saved = fs::read(&path).expect("read saved");
+    let decoded = decode(&saved, Encoding::Gb18030);
+    assert!(!decoded.had_errors);
+    assert_eq!(decoded.text, content);
+}
+
+#[test]
+fn release_file_mapping_preserves_content() {
+    let dir = TempDir::new("release-map");
+    let path = dir.file("mapped.txt");
+    write(&path, b"mapped content\nsecond line\n");
+    let mut doc = Document::open(&path).expect("open");
+    assert!(doc.is_memory_mapped());
+    doc.release_file_mapping();
+    assert_eq!(doc.text().expect("text"), "mapped content\nsecond line\n");
+    #[cfg(windows)]
+    assert!(!doc.is_memory_mapped());
 }

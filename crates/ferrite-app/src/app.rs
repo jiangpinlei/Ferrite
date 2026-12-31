@@ -1,6 +1,7 @@
 //! Application state, command dispatch and the eframe `App` implementation.
 
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,13 +18,14 @@ use ferrite_text_tools::TextToolsPlugin;
 
 use crate::commands;
 use crate::explorer_search::ExplorerSearchState;
+use crate::file_ops;
 use crate::find_files::FileHit;
 use crate::fonts;
 use crate::remote::{
     self, RemoteCreateOutcome, RemoteFetchOutcome, RemoteListOutcome, RemoteState,
 };
 use crate::runner::RunConsole;
-use crate::tabs::Tab;
+use crate::tabs::{FileStamp, Tab};
 use crate::theme::{Palette, ThemeMode};
 use crate::workspace::Workspace;
 
@@ -140,6 +142,8 @@ pub(crate) struct SearchState {
     pub(crate) results: Vec<SearchHit>,
     /// Summary for the result list.
     pub(crate) results_title: Option<String>,
+    /// Pin the find dialog to the top edge of the window.
+    pub(crate) pinned: bool,
 }
 
 impl Default for SearchState {
@@ -164,6 +168,7 @@ impl Default for SearchState {
             replace_history: Vec::new(),
             results: Vec::new(),
             results_title: None,
+            pinned: false,
         }
     }
 }
@@ -496,6 +501,70 @@ const AUTOSAVE_IDLE: Duration = Duration::from_millis(700);
 /// Maximum interval between snapshots while the user keeps typing.
 const AUTOSAVE_PERIODIC: Duration = Duration::from_secs(4);
 
+/// A file-backed tab that was closed, kept so Ctrl+Shift+T can reopen it.
+#[derive(Debug, Clone)]
+pub(crate) struct ClosedTab {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) remote: Option<RemoteLocation>,
+    pub(crate) caret: usize,
+    pub(crate) scroll_line: usize,
+    pub(crate) scroll_frac: f32,
+    pub(crate) scroll_x: f32,
+}
+
+/// Prompt shown when a local file changes on disk while it is open.
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalChangeDialog {
+    pub(crate) tab_id: u64,
+    pub(crate) display_name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) dirty: bool,
+    pub(crate) deleted: bool,
+}
+
+/// Prompt shown when saving would overwrite an external modification.
+#[derive(Debug, Clone)]
+pub(crate) struct SaveConflictDialog {
+    pub(crate) tab_id: u64,
+    pub(crate) display_name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) readonly: bool,
+}
+
+/// State of the side-by-side split editor.
+#[derive(Debug, Clone)]
+pub(crate) struct SplitView {
+    pub(crate) left: u64,
+    pub(crate) right: u64,
+    pub(crate) focus_right: bool,
+}
+
+/// One line row in the disk-comparison view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffKind {
+    Same,
+    Removed,
+    Added,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiffRow {
+    pub(crate) old_line: Option<usize>,
+    pub(crate) new_line: Option<usize>,
+    pub(crate) old_text: String,
+    pub(crate) new_text: String,
+    pub(crate) kind: DiffKind,
+}
+
+#[derive(Debug)]
+pub(crate) struct DiffView {
+    pub(crate) title: String,
+    pub(crate) rows: Vec<DiffRow>,
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
+    pub(crate) message: Option<String>,
+}
+
 /// The Ferrite desktop application.
 pub struct FerriteApp {
     pub(crate) ctx: egui::Context,
@@ -566,6 +635,26 @@ pub struct FerriteApp {
     pub(crate) explorer_panel_rect: Option<egui::Rect>,
     /// In-app working console for running the active script.
     pub(crate) run_console: RunConsole,
+    /// Side-by-side split editor: tab ids shown left/right and focused side.
+    pub(crate) split_view: Option<SplitView>,
+    /// Disk-comparison window state.
+    pub(crate) diff_view: Option<DiffView>,
+    /// Recent editor clipboard texts, newest first.
+    pub(crate) clipboard_history: Vec<String>,
+    /// Whether the clipboard history panel is open.
+    pub(crate) show_clipboard_history: bool,
+    /// Background update check/download state and dialog.
+    pub(crate) update: crate::updater::UpdateState,
+    /// File paths forwarded by later launches (single-instance IPC).
+    pub(crate) instance_rx: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+    /// Recently closed file-backed tabs, newest last (Ctrl+Shift+T).
+    pub(crate) closed_tabs: Vec<ClosedTab>,
+    /// Dialog asking whether to reload a file that changed on disk.
+    pub(crate) external_dialog: Option<ExternalChangeDialog>,
+    /// Dialog asking whether to overwrite an externally modified file on save.
+    pub(crate) save_conflict: Option<SaveConflictDialog>,
+    /// Throttles polling of local files for external modifications.
+    last_disk_check: Instant,
     pub(crate) allow_exit: bool,
     pub(crate) status_message: String,
     pub(crate) focus_editor: bool,
@@ -637,6 +726,22 @@ impl FerriteApp {
         let mut remote = RemoteState::default();
         remote.load_secrets(&config.ssh_connections);
 
+        let search = SearchState {
+            case_sensitive: config.search_case_sensitive,
+            whole_word: config.search_whole_word,
+            match_newline: config.search_match_newline,
+            backward: config.search_backward,
+            wrap_around: config.search_wrap_around,
+            in_selection: config.search_in_selection,
+            pinned: config.search_pinned,
+            mode: match config.search_mode.as_str() {
+                "extended" => SearchMode::Extended,
+                "regex" => SearchMode::Regex,
+                _ => SearchMode::Normal,
+            },
+            ..SearchState::default()
+        };
+
         let mut app = Self {
             ctx,
             tabs: Vec::new(),
@@ -655,7 +760,7 @@ impl FerriteApp {
             pending_backup_since: None,
             backup_signature: Vec::new(),
             palette,
-            search: SearchState::default(),
+            search,
             palette_state: PaletteState::default(),
             goto: GotoState::default(),
             show_about: false,
@@ -685,6 +790,16 @@ impl FerriteApp {
             remote_selected: None,
             explorer_panel_rect: None,
             run_console: RunConsole::default(),
+            split_view: None,
+            diff_view: None,
+            clipboard_history: Vec::new(),
+            show_clipboard_history: false,
+            update: crate::updater::UpdateState::default(),
+            instance_rx: None,
+            closed_tabs: Vec::new(),
+            external_dialog: None,
+            save_conflict: None,
+            last_disk_check: Instant::now(),
             allow_exit: false,
             status_message: String::new(),
             focus_editor: true,
@@ -768,11 +883,12 @@ impl FerriteApp {
 
     /// Opens `path` in a new tab, or activates the existing tab.
     pub(crate) fn open_file(&mut self, path: &Path) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.editor.document().path() == Some(path))
-        {
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.editor
+                .document()
+                .path()
+                .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+        }) {
             self.active = index;
             self.note_tab_switch();
             return;
@@ -801,18 +917,26 @@ impl FerriteApp {
     pub(crate) fn open_file_at(&mut self, path: &Path, range: Option<Range<usize>>) {
         self.open_file(path);
         if let Some(range) = range {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                match tab.editor.select_range(range) {
-                    Ok(()) => {
-                        tab.reveal_caret = true;
-                        let (line, column) = tab.editor.caret_line_col();
-                        self.status_message =
-                            format!("已定位：第 {} 行，第 {} 列", line + 1, column + 1);
-                    }
-                    Err(err) => {
-                        self.status_message =
-                            format!("已打开文件，但定位失败：{}（{}）", err, err.code())
-                    }
+            // Opening may have failed (deleted/unreadable file); only apply
+            // the result range when the active tab really is that file.
+            let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| {
+                tab.editor
+                    .document()
+                    .path()
+                    .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+            }) else {
+                return;
+            };
+            match tab.editor.select_range(range) {
+                Ok(()) => {
+                    tab.reveal_caret = true;
+                    let (line, column) = tab.editor.caret_line_col();
+                    self.status_message =
+                        format!("已定位：第 {} 行，第 {} 列", line + 1, column + 1);
+                }
+                Err(err) => {
+                    self.status_message =
+                        format!("已打开文件，但定位失败：{}（{}）", err, err.code())
                 }
             }
         }
@@ -821,14 +945,15 @@ impl FerriteApp {
     /// Loads `path` into a new tab without changing status messages or saving
     /// configuration; used when restoring a session at startup.
     fn open_file_quiet(&mut self, path: &Path) -> ferrite_core::Result<()> {
-        if self
-            .tabs
-            .iter()
-            .any(|tab| tab.editor.document().path() == Some(path))
-        {
+        if self.tabs.iter().any(|tab| {
+            tab.editor
+                .document()
+                .path()
+                .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+        }) {
             return Ok(());
         }
-        let mut editor = Editor::open(path)?;
+        let mut editor = Editor::open_with_threshold(path, self.config.large_file_threshold_bytes)?;
         let language_id = self.detect_language(path);
         apply_language_profile(
             &self.registry,
@@ -841,7 +966,9 @@ impl FerriteApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let id = self.next_tab_id();
-        self.tabs.push(Tab::new(id, editor, name, language_id));
+        let mut tab = Tab::new(id, editor, name, language_id);
+        tab.disk_stamp = FileStamp::read(path);
+        self.tabs.push(tab);
         Ok(())
     }
 
@@ -852,47 +979,54 @@ impl FerriteApp {
         let backup_dir = self.backup_dir.clone();
         let mut any = false;
         for entry in snapshot.tabs.iter().take(MAX_SESSION_FILES) {
-            let backup_text = entry
+            let backup_path = entry
                 .backup
                 .as_deref()
                 .and_then(safe_backup_name)
-                .and_then(|name| std::fs::read_to_string(backup_dir.join(name)).ok());
+                .map(|name| backup_dir.join(name));
+            let restored_from_backup =
+                entry.dirty && backup_path.as_ref().is_some_and(|path| path.is_file());
 
-            // File-backed tab whose file still exists on disk.
-            if let Some(path) = entry.path.as_deref().filter(|path| path.is_file()) {
-                let before = self.tabs.len();
-                if self.open_file_quiet(path).is_ok() {
-                    let index = if self.tabs.len() > before {
-                        Some(self.tabs.len() - 1)
-                    } else {
-                        self.tabs
-                            .iter()
-                            .position(|tab| tab.editor.document().path() == Some(path))
-                    };
-                    if let Some(index) = index {
-                        any = true;
-                        let tab = &mut self.tabs[index];
-                        if let Some(target) = entry.remote.as_ref() {
-                            tab.remote = Some(target.clone());
-                            tab.display_name = remote::display_name(target);
-                        }
-                        if entry.dirty {
-                            if let Some(text) = backup_text.as_deref() {
-                                let _ = tab.editor.replace_entire_text(text);
-                                tab.editor.set_dirty(true);
-                                tab.reset_highlight();
+            // File-backed tab whose file still exists on disk and has no
+            // unsaved backup to restore.
+            if !restored_from_backup {
+                if let Some(path) = entry.path.as_deref().filter(|path| path.is_file()) {
+                    let before = self.tabs.len();
+                    if self.open_file_quiet(path).is_ok() {
+                        let index = if self.tabs.len() > before {
+                            Some(self.tabs.len() - 1)
+                        } else {
+                            self.tabs.iter().position(|tab| {
+                                tab.editor
+                                    .document()
+                                    .path()
+                                    .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+                            })
+                        };
+                        if let Some(index) = index {
+                            any = true;
+                            let tab = &mut self.tabs[index];
+                            if let Some(target) = entry.remote.as_ref() {
+                                tab.remote = Some(target.clone());
+                                tab.display_name = remote::display_name(target);
+                                tab.disk_stamp = None;
                             }
-                            apply_saved_line_ending(&mut tab.editor, entry.line_ending.as_deref());
+                            if entry.dirty {
+                                apply_saved_line_ending(
+                                    &mut tab.editor,
+                                    entry.line_ending.as_deref(),
+                                );
+                            }
+                            restore_view_state(tab, entry);
                         }
-                        restore_view_state(tab, entry);
+                        continue;
                     }
-                    continue;
                 }
             }
 
             // Untitled tab, or a file deleted since the snapshot. Without a
             // backup there is nothing to show for a missing file.
-            if entry.path.is_some() && backup_text.is_none() {
+            if !restored_from_backup && entry.path.is_some() {
                 continue;
             }
             let language_id = entry
@@ -903,10 +1037,36 @@ impl FerriteApp {
                     Some(path) => self.detect_language(path),
                     None => "plain".to_owned(),
                 });
-            let mut editor = match backup_text.as_deref() {
-                Some(text) => Editor::from_text(text),
-                None => Editor::new(),
+            let mut editor = if restored_from_backup {
+                let backup = backup_path.as_ref().expect("checked above");
+                // Open the backup through the paged reader so restoring a huge
+                // dirty buffer does not read the whole file into heap. Threshold
+                // 1 forces the non-mapped paged backend, which also keeps the
+                // backup replaceable while the restored tab is open.
+                match ferrite_core::Document::open_with_threshold(backup, 1) {
+                    Ok(document) => Editor::from_document(document),
+                    Err(_) => match std::fs::read_to_string(backup) {
+                        Ok(text) => Editor::from_text(&text),
+                        Err(_) => continue,
+                    },
+                }
+            } else {
+                Editor::new()
             };
+            if restored_from_backup {
+                if let Some(path) = entry.path.as_ref() {
+                    // Restore the original binding for a remote cache or a
+                    // file deleted since the snapshot, so saving still writes
+                    // back to the right remote/local path instead of becoming
+                    // an unrelated untitled buffer.
+                    if entry.remote.is_some() {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    editor.document_mut().set_path(path.clone());
+                }
+            }
             if entry.dirty {
                 editor.set_dirty(true);
             }
@@ -934,6 +1094,14 @@ impl FerriteApp {
             let id = self.next_tab_id();
             let mut tab = Tab::new(id, editor, name, language_id);
             restore_view_state(&mut tab, entry);
+            if let Some(target) = entry.remote.clone() {
+                tab.remote = Some(target.clone());
+                tab.display_name = remote::display_name(&target);
+                tab.disk_stamp = None;
+            } else if let Some(path) = entry.path.as_ref() {
+                tab.disk_stamp = FileStamp::read(path);
+                tab.disk_missing = tab.disk_stamp.is_none();
+            }
             self.tabs.push(tab);
             any = true;
         }
@@ -961,9 +1129,12 @@ impl FerriteApp {
             self.active = active_path
                 .as_deref()
                 .and_then(|path| {
-                    self.tabs
-                        .iter()
-                        .position(|tab| tab.editor.document().path() == Some(path))
+                    self.tabs.iter().position(|tab| {
+                        tab.editor
+                            .document()
+                            .path()
+                            .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+                    })
                 })
                 .unwrap_or(0);
         }
@@ -972,8 +1143,10 @@ impl FerriteApp {
     /// Writes backups for dirty tabs and records the full session snapshot
     /// (`session.json`), keeping the legacy `config.json` session fields in
     /// sync for older builds.
-    pub(crate) fn persist_session(&mut self) {
-        self.sync_backups();
+    /// Writes backups and the session snapshot. Returns `false` when either
+    /// step failed so exit paths can refuse to close and avoid losing edits.
+    pub(crate) fn persist_session(&mut self) -> bool {
+        let mut ok = self.sync_backups();
 
         let mut paths = Vec::new();
         let mut active_path: Option<PathBuf> = None;
@@ -1013,11 +1186,13 @@ impl FerriteApp {
             active: self.active,
         };
         if let Err(err) = snapshot.save(&self.session_path) {
+            ok = false;
             self.status_message = format!("无法保存会话：{}（{}）", err, err.code());
         }
         self.last_backup = Instant::now();
         self.pending_backup_since = None;
         self.backup_signature = self.tab_signature();
+        ok
     }
 
     /// Returns the current tab revisions and dirty flags.
@@ -1030,9 +1205,10 @@ impl FerriteApp {
 
     /// Mirrors dirty buffers into the backup directory and removes backups
     /// whose tab was saved, closed, discarded or renamed.
-    fn sync_backups(&mut self) {
+    fn sync_backups(&mut self) -> bool {
         let dir = self.backup_dir.clone();
-        let mut tasks: Vec<(u64, String, u64, String)> = Vec::new();
+        let mut tasks: Vec<(u64, String, u64)> = Vec::new();
+        let mut ok = true;
         let mut used: Vec<String> = Vec::new();
         for tab in &self.tabs {
             if !tab.editor.is_dirty() {
@@ -1045,19 +1221,24 @@ impl FerriteApp {
                 .get(&tab.id)
                 .is_some_and(|entry| entry.name == name && entry.revision == revision);
             if !up_to_date {
-                if let Ok(text) = tab.editor.document().text() {
-                    tasks.push((tab.id, name.clone(), revision, text));
-                }
+                tasks.push((tab.id, name.clone(), revision));
             }
             used.push(name);
         }
-        for (id, name, revision, text) in tasks {
-            let result = write_backup_file(&dir, &name, text.as_bytes());
+        for (id, name, revision) in tasks {
+            let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+                continue;
+            };
+            // Stream the document in bounded chunks: materialising a huge
+            // dirty buffer into one String for every autosave would defeat
+            // large-file mode.
+            let result = write_backup_document(&dir, &name, tab.editor.document());
             match result {
                 Ok(()) => {
                     self.backed_up.insert(id, BackedUp { name, revision });
                 }
                 Err(err) => {
+                    ok = false;
                     self.status_message = format!("无法备份未保存内容：{err}");
                 }
             }
@@ -1082,6 +1263,7 @@ impl FerriteApp {
                 }
             }
         }
+        ok
     }
 
     /// Backs up unsaved edits shortly after typing stops (and periodically
@@ -1198,12 +1380,53 @@ impl FerriteApp {
         if index >= self.tabs.len() {
             return;
         }
-        // A closed remote tab drops its cache buffer; reopening fetches fresh.
+        // Remember file-backed tabs so Ctrl+Shift+T can reopen them. Untitled
+        // buffers have no stable source and are intentionally not recorded.
+        let closed = {
+            let tab = &self.tabs[index];
+            if let Some(remote) = tab.remote.clone() {
+                Some(ClosedTab {
+                    path: None,
+                    remote: Some(remote),
+                    caret: tab.editor.caret(),
+                    scroll_line: tab.scroll_line,
+                    scroll_frac: tab.scroll_frac,
+                    scroll_x: tab.scroll_x,
+                })
+            } else {
+                tab.editor.document().path().map(|path| ClosedTab {
+                    path: Some(path.to_path_buf()),
+                    remote: None,
+                    caret: tab.editor.caret(),
+                    scroll_line: tab.scroll_line,
+                    scroll_frac: tab.scroll_frac,
+                    scroll_x: tab.scroll_x,
+                })
+            }
+        };
+        if let Some(closed) = closed {
+            self.closed_tabs.push(closed);
+            const MAX_CLOSED_TABS: usize = 20;
+            if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
+                self.closed_tabs.drain(..overflow);
+            }
+        }
+        // A closed remote tab drops its cache buffer; reopen fetches fresh.
+        // Keep the cache if another tab (for example a duplicate restored
+        // session entry) still points at the same remote path.
         if let Some(target) = self.tabs[index].remote.as_ref() {
-            let cache = remote::cache_path(target);
-            let _ = std::fs::remove_file(&cache);
-            if let Some(dir) = cache.parent() {
-                let _ = std::fs::remove_dir(dir);
+            let still_open = self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(other, tab)| other != index && tab.remote.as_ref() == Some(target));
+            if !still_open {
+                let cache = remote::cache_path(target);
+                let _ = std::fs::remove_file(&cache);
+                if let Some(dir) = cache.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
             }
         }
         self.tabs.remove(index);
@@ -1350,7 +1573,7 @@ impl FerriteApp {
                 return;
             }
         }
-        match Editor::open(&path) {
+        match Editor::open_with_threshold(&path, self.config.large_file_threshold_bytes) {
             Ok(mut editor) => {
                 let id = self.tabs[index].id;
                 let name = remote_target
@@ -1370,6 +1593,9 @@ impl FerriteApp {
                 );
                 let mut tab = Tab::new(id, editor, name, language_id);
                 tab.remote = remote_target.clone();
+                if remote_target.is_none() {
+                    tab.disk_stamp = FileStamp::read(&path);
+                }
                 self.tabs[index] = tab;
                 self.match_cache.key = None;
                 self.focus_editor = true;
@@ -1377,6 +1603,180 @@ impl FerriteApp {
                     Some(target) => format!("已从远程重新加载 {}", target.label()),
                     None => format!("已从磁盘重新加载 {}", path.display()),
                 };
+                self.persist_session();
+                self.refresh_window_title();
+            }
+            Err(err) => {
+                self.status_message = format!(
+                    "重新加载 {} 失败：{}（{}）",
+                    path.display(),
+                    err,
+                    err.code()
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Recently closed tabs and external change detection
+    // ------------------------------------------------------------------
+
+    /// Reopens the most recently closed file-backed tab (Ctrl+Shift+T).
+    pub(crate) fn reopen_closed_tab(&mut self) {
+        let Some(closed) = self.closed_tabs.pop() else {
+            self.status_message = "没有最近关闭的标签页".to_owned();
+            return;
+        };
+        if let Some(remote) = closed.remote {
+            // The cache file was removed on close, so fetch the remote copy
+            // again; the existing connection credentials are reused.
+            self.open_ssh_remote_file(remote);
+            return;
+        }
+        let Some(path) = closed.path else {
+            return;
+        };
+        if !path.is_file() {
+            self.status_message = format!("无法重新打开：{} 已不存在", path.display());
+            return;
+        }
+        self.open_file(&path);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| {
+            tab.editor
+                .document()
+                .path()
+                .is_some_and(|tab_path| file_ops::same_path(tab_path, path.as_path()))
+        }) {
+            let len = tab.editor.document().len();
+            let mut caret = closed.caret.min(len);
+            while caret > 0 && !tab.editor.document().is_char_boundary(caret) {
+                caret -= 1;
+            }
+            let _ = tab.editor.set_caret(caret);
+            tab.column = None;
+            tab.scroll_line = closed.scroll_line;
+            tab.scroll_frac = closed.scroll_frac;
+            tab.scroll_x = closed.scroll_x;
+            tab.reveal_caret = false;
+            self.status_message = format!("已重新打开 {}", path.display());
+        }
+    }
+
+    /// Polls local files once per second and prompts when another program has
+    /// modified a file that is open in a tab.
+    pub(crate) fn check_external_changes(&mut self) {
+        if self.last_disk_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        // Do not stack dialogs on top of a close confirmation or an already
+        // visible external-change prompt; the next tick will retry.
+        if self.external_dialog.is_some()
+            || self.save_conflict.is_some()
+            || self.confirm_dialog.is_some()
+            || self.pending_close.is_some()
+            || self.confirm_tab.is_some()
+        {
+            return;
+        }
+        let mut candidate = None;
+        for tab in &mut self.tabs {
+            if tab.remote.is_some() {
+                continue;
+            }
+            let Some(path) = tab.editor.document().path().map(Path::to_path_buf) else {
+                continue;
+            };
+            let stamp = FileStamp::read(&path);
+            let Some(stamp) = stamp else {
+                if tab.disk_stamp.is_some() && !tab.disk_missing {
+                    tab.disk_missing = true;
+                    candidate = Some(ExternalChangeDialog {
+                        tab_id: tab.id,
+                        display_name: tab.display_name.clone(),
+                        path,
+                        dirty: tab.editor.is_dirty(),
+                        deleted: true,
+                    });
+                    break;
+                }
+                continue;
+            };
+            if tab.disk_missing {
+                // The file was deleted earlier and has now been recreated.
+                tab.disk_missing = false;
+                tab.disk_stamp = Some(stamp);
+                candidate = Some(ExternalChangeDialog {
+                    tab_id: tab.id,
+                    display_name: tab.display_name.clone(),
+                    path,
+                    dirty: tab.editor.is_dirty(),
+                    deleted: false,
+                });
+                break;
+            }
+            match tab.disk_stamp.as_ref() {
+                None => tab.disk_stamp = Some(stamp),
+                Some(old) if old != &stamp => {
+                    // Record the new baseline so returning to the app does not
+                    // repeatedly prompt for the same change.
+                    tab.disk_stamp = Some(stamp);
+                    candidate = Some(ExternalChangeDialog {
+                        tab_id: tab.id,
+                        display_name: tab.display_name.clone(),
+                        path,
+                        dirty: tab.editor.is_dirty(),
+                        deleted: false,
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(dialog) = candidate {
+            self.status_message = format!("{} 已在外部修改", dialog.display_name);
+            self.external_dialog = Some(dialog);
+        }
+    }
+
+    /// Reloads a local tab from disk, discarding any unsaved edits. Used by
+    /// the external-change prompt after the user confirms the reload.
+    pub(crate) fn reload_tab_discarding_changes(&mut self, tab_id: u64) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        if self.tabs[index].remote.is_some() {
+            return;
+        }
+        let Some(path) = self.tabs[index]
+            .editor
+            .document()
+            .path()
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        match Editor::open_with_threshold(&path, self.config.large_file_threshold_bytes) {
+            Ok(mut editor) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let language_id = self.detect_language(&path);
+                apply_language_profile(
+                    &self.registry,
+                    self.config.tab_width,
+                    &mut editor,
+                    &language_id,
+                );
+                let mut tab = Tab::new(tab_id, editor, name, language_id);
+                tab.disk_stamp = FileStamp::read(&path);
+                self.tabs[index] = tab;
+                self.match_cache.key = None;
+                if self.active == index {
+                    self.focus_editor = true;
+                }
+                self.status_message = format!("已重新加载 {}", path.display());
                 self.persist_session();
                 self.refresh_window_title();
             }
@@ -1849,12 +2249,19 @@ impl FerriteApp {
                 } else {
                     self.tabs
                         .iter()
-                        .position(|tab| tab.editor.document().path() == Some(cache.as_path()))
+                        .position(|tab| {
+                            tab.editor.document().path().is_some_and(|tab_path| {
+                                file_ops::same_path(tab_path, cache.as_path())
+                            })
+                        })
                         .unwrap_or(self.active)
                 };
                 let tab = &mut self.tabs[index];
                 tab.remote = Some(target.clone());
                 tab.display_name = remote::display_name(&target);
+                // Remote files are checked through the SFTP connection, not
+                // through local cache metadata.
+                tab.disk_stamp = None;
                 self.active = index;
                 self.note_tab_switch();
                 self.status_message = format!("已打开远程文件 {}", target.label());
@@ -1932,6 +2339,9 @@ impl FerriteApp {
     /// Saves tab `id`, showing a save-as dialog when the tab is untitled or
     /// `force_dialog` is `true`.
     pub(crate) fn save_tab(&mut self, id: u64, force_dialog: bool) -> bool {
+        if self.save_conflict.is_some() {
+            return false;
+        }
         let Some(index) = self.tab_index(id) else {
             return false;
         };
@@ -1951,6 +2361,54 @@ impl FerriteApp {
             .path()
             .map(Path::to_path_buf);
         let needs_dialog = force_dialog || existing_path.is_none();
+        if remote_target.is_none() && !needs_dialog {
+            // Never overwrite a file that another program changed since our
+            // last observed stamp without asking. This also catches edits made
+            // between the once-per-second watcher polls.
+            if self
+                .external_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.tab_id == id)
+            {
+                self.status_message = "文件已在外部修改，请先处理外部修改提示后再保存".to_owned();
+                return false;
+            }
+            let Some(path) = existing_path.as_deref() else {
+                return false;
+            };
+            let current = FileStamp::read(path);
+            if let (Some(old), Some(current)) = (self.tabs[index].disk_stamp.as_ref(), current) {
+                if old != &current {
+                    self.save_conflict = Some(SaveConflictDialog {
+                        tab_id: id,
+                        display_name: self.tabs[index].display_name.clone(),
+                        path: path.to_path_buf(),
+                        readonly: false,
+                    });
+                    self.status_message = format!(
+                        "“{}”在外部被修改，请选择是否覆盖保存",
+                        self.tabs[index].display_name
+                    );
+                    return false;
+                }
+            }
+            let readonly = std::fs::metadata(path)
+                .map(|meta| meta.permissions().readonly())
+                .unwrap_or(false);
+            if readonly {
+                self.save_conflict = Some(SaveConflictDialog {
+                    tab_id: id,
+                    display_name: self.tabs[index].display_name.clone(),
+                    path: path.to_path_buf(),
+                    readonly: true,
+                });
+                self.status_message = format!(
+                    "“{}”是只读文件，确认后临时清除只读属性保存",
+                    self.tabs[index].display_name
+                );
+                return false;
+            }
+        }
         let target = if needs_dialog {
             let default_name = existing_path
                 .as_ref()
@@ -2010,6 +2468,9 @@ impl FerriteApp {
                 if let Some(name) = target.file_name() {
                     self.tabs[index].display_name = name.to_string_lossy().into_owned();
                 }
+                self.tabs[index].disk_stamp = FileStamp::read(&target);
+                self.tabs[index].disk_missing = false;
+                self.save_conflict = None;
                 if needs_dialog {
                     // Saving under a new name may change the detected language
                     // (for example an untitled JSON document saved as .json).
@@ -2121,13 +2582,15 @@ impl FerriteApp {
         if tab.column.is_some() {
             let text = crate::column::copy_text(tab);
             if !text.is_empty() {
-                self.ctx.copy_text(text);
+                self.ctx.copy_text(text.clone());
+                self.record_clipboard_text(&text);
             }
             return;
         }
         if let Some(text) = tab.editor.selected_text() {
             if !text.is_empty() {
-                self.ctx.copy_text(text);
+                self.ctx.copy_text(text.clone());
+                self.record_clipboard_text(&text);
             }
         }
     }
@@ -2149,7 +2612,8 @@ impl FerriteApp {
                 }
                 tab.reveal_caret = true;
             }
-            self.ctx.copy_text(text);
+            self.ctx.copy_text(text.clone());
+            self.record_clipboard_text(&text);
             return;
         }
         let Some(text) = tab.editor.selected_text() else {
@@ -2158,7 +2622,8 @@ impl FerriteApp {
         if text.is_empty() {
             return;
         }
-        self.ctx.copy_text(text);
+        self.ctx.copy_text(text.clone());
+        self.record_clipboard_text(&text);
         let outcome = match self.tabs.get_mut(self.active) {
             Some(tab) => Some(tab.editor.backspace()),
             None => None,
@@ -2645,6 +3110,40 @@ impl FerriteApp {
             self.find_files.message = Some("请先选择要搜索的文件夹".to_owned());
             return;
         };
+        // Folder replace works on disk. If an affected file is open with
+        // unsaved edits, a later save from that tab would silently overwrite
+        // the replacement; ask the user to resolve those editors first.
+        let dirty_open: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.remote.is_none()
+                    && tab.editor.is_dirty()
+                    && tab
+                        .editor
+                        .document()
+                        .path()
+                        .is_some_and(|tab_path| file_ops::is_within(tab_path, &folder))
+            })
+            .map(|tab| tab.display_name.clone())
+            .collect();
+        if !dirty_open.is_empty() {
+            let sample = dirty_open
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let more = if dirty_open.len() > 3 {
+                format!(" 等 {} 个", dirty_open.len())
+            } else {
+                String::new()
+            };
+            self.find_files.message = Some(format!(
+                "文件夹内有未保存的打开文件（{sample}{more}），请先保存或关闭后再执行全部替换"
+            ));
+            return;
+        }
         let options = self.search.options();
         let report = crate::find_files::replace_folder(
             &folder,
@@ -2688,14 +3187,19 @@ impl FerriteApp {
     /// Reloads an open, unmodified tab whose document is `path` after an
     /// external rewrite.
     fn reload_path_if_open(&mut self, path: &Path) {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.editor.document().path() == Some(path) && !tab.editor.is_dirty())
-        else {
+        let Some(index) = self.tabs.iter().position(|tab| {
+            !tab.editor.is_dirty()
+                && tab
+                    .editor
+                    .document()
+                    .path()
+                    .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+        }) else {
             return;
         };
-        let Ok(mut editor) = Editor::open(path) else {
+        let Ok(mut editor) =
+            Editor::open_with_threshold(path, self.config.large_file_threshold_bytes)
+        else {
             return;
         };
         editor.set_tab_width(self.config.tab_width);
@@ -2715,7 +3219,12 @@ impl FerriteApp {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        if tab.editor.document().path() != Some(hit.path.as_path()) {
+        if !tab
+            .editor
+            .document()
+            .path()
+            .is_some_and(|tab_path| file_ops::same_path(tab_path, hit.path.as_path()))
+        {
             return;
         }
         let len = tab.editor.document().len();
@@ -2809,10 +3318,16 @@ impl FerriteApp {
     pub(crate) fn request_exit(&mut self) {
         if self.config.restore_session && self.pending_close.is_none() && self.confirm_tab.is_none()
         {
-            self.persist_session();
-            self.allow_exit = true;
-            remote::close_all_sessions();
-            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            if self.persist_session() {
+                self.allow_exit = true;
+                remote::close_all_sessions();
+                self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                self.show_error_dialog(
+                    "退出已取消",
+                    "无法完整备份未保存的编辑内容或会话，已取消退出以避免数据丢失。请检查磁盘空间和配置目录权限后重试。",
+                );
+            }
             return;
         }
         let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
@@ -2844,10 +3359,16 @@ impl FerriteApp {
                 self.pending_close = None;
                 self.confirm_tab = None;
                 if exit_after {
-                    self.persist_session();
-                    self.allow_exit = true;
-                    remote::close_all_sessions();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if self.persist_session() {
+                        self.allow_exit = true;
+                        remote::close_all_sessions();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        self.show_error_dialog(
+                            "退出已取消",
+                            "无法完整备份未保存的编辑内容或会话，已取消退出以避免数据丢失。",
+                        );
+                    }
                 }
                 return;
             };
@@ -2882,6 +3403,72 @@ impl FerriteApp {
             }
             self.advance_pending_close(ctx);
         }
+    }
+
+    /// Overwrites an externally modified file after the user confirmed the
+    /// save-conflict prompt.
+    pub(crate) fn confirm_save_conflict_overwrite(&mut self) {
+        let Some(dialog) = self.save_conflict.take() else {
+            return;
+        };
+        if dialog.readonly {
+            let original = std::fs::metadata(&dialog.path)
+                .ok()
+                .map(|meta| meta.permissions());
+            if let Some(mut writable) = original.clone() {
+                make_owner_writable(&mut writable);
+                if let Err(err) = std::fs::set_permissions(&dialog.path, writable) {
+                    self.status_message = format!("无法清除只读属性：{err}");
+                    return;
+                }
+            }
+            let saved = self.save_tab(dialog.tab_id, false);
+            if let Some(mut readonly) = original {
+                readonly.set_readonly(true);
+                if let Err(err) = std::fs::set_permissions(&dialog.path, readonly) {
+                    self.status_message = format!("保存成功，但恢复只读属性失败：{err}");
+                }
+            }
+            if saved {
+                if let Some(index) = self.tab_index(dialog.tab_id) {
+                    self.tabs[index].disk_stamp = FileStamp::read(&dialog.path);
+                }
+                self.finish_confirmed_save_flow(dialog.tab_id);
+            }
+            return;
+        }
+        if let Some(index) = self.tab_index(dialog.tab_id) {
+            self.tabs[index].disk_stamp = FileStamp::read(&dialog.path);
+            self.tabs[index].disk_missing = false;
+        }
+        if self.save_tab(dialog.tab_id, false) {
+            self.finish_confirmed_save_flow(dialog.tab_id);
+        }
+    }
+
+    /// Opens Save As for a save-conflict tab and resumes a pending close flow
+    /// when the save succeeds.
+    pub(crate) fn confirm_save_conflict_save_as(&mut self) {
+        let Some(dialog) = self.save_conflict.take() else {
+            return;
+        };
+        if self.save_tab(dialog.tab_id, true) {
+            self.finish_confirmed_save_flow(dialog.tab_id);
+        }
+    }
+
+    fn finish_confirmed_save_flow(&mut self, id: u64) {
+        if self.confirm_tab != Some(id) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.confirm_tab = None;
+        if let Some(pending) = self.pending_close.as_mut() {
+            if pending.queue.first() == Some(&id) {
+                pending.queue.remove(0);
+            }
+        }
+        self.advance_pending_close(&ctx);
     }
 
     /// Handles the "discard" choice in the unsaved-changes dialog.
@@ -2922,9 +3509,16 @@ impl FerriteApp {
             return;
         }
         if self.config.restore_session {
-            self.persist_session();
-            self.allow_exit = true;
-            remote::close_all_sessions();
+            if self.persist_session() {
+                self.allow_exit = true;
+                remote::close_all_sessions();
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.show_error_dialog(
+                    "退出已取消",
+                    "无法完整备份未保存的编辑内容或会话，已取消退出以避免数据丢失。",
+                );
+            }
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2969,6 +3563,7 @@ impl FerriteApp {
         match id {
             "edit.undo" => self.active_tab().is_some_and(|tab| tab.editor.can_undo()),
             "edit.redo" => self.active_tab().is_some_and(|tab| tab.editor.can_redo()),
+            "file.reopen_closed" => !self.closed_tabs.is_empty(),
             "edit.cut" | "edit.copy" => self.active_tab().is_some_and(|tab| {
                 tab.column.is_some_and(|column| !column.is_empty())
                     || !tab.editor.selection().is_empty()
@@ -3024,7 +3619,13 @@ impl FerriteApp {
 
     /// Consumes global keyboard shortcuts and dispatches the matching command.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let editor_focused = ctx.memory(|m| m.has_focus(crate::view::editor_view_id()));
+        let editor_focused = ctx.memory(|m| {
+            m.has_focus(crate::view::editor_view_id()) || m.has_focus(crate::view::split_view_id())
+        });
+        // When an egui text field (search box, rename field, …) owns the
+        // keyboard, Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z belong to that field, not to
+        // the document.
+        let editing_text_field = ctx.wants_keyboard_input() && !editor_focused;
         let mut command: Option<&'static str> = None;
         let mut find_direction: Option<bool> = None;
         ctx.input_mut(|input| {
@@ -3034,7 +3635,7 @@ impl FerriteApp {
             let command_alt = Modifiers::COMMAND | Modifiers::ALT;
             // More specific shortcuts must be tested first because extra Shift
             // is ignored when matching.
-            if input.consume_key(command_shift, Key::Z) {
+            if !editing_text_field && input.consume_key(command_shift, Key::Z) {
                 command = Some("edit.redo");
             } else if input.consume_key(command_shift, Key::OpenBracket) {
                 command = Some("edit.fold_toggle");
@@ -3048,8 +3649,16 @@ impl FerriteApp {
                 command = Some("edit.minify_document");
             } else if input.consume_key(command_shift, Key::S) {
                 command = Some("file.save_as");
+            } else if input.consume_key(command_shift, Key::T) {
+                command = Some("file.reopen_closed");
             } else if input.consume_key(command_shift, Key::P) {
                 command = Some("edit.command_palette");
+            } else if editor_focused && input.consume_key(command_shift, Key::D) {
+                command = Some("edit.select_next_occurrence");
+            } else if editor_focused && input.consume_key(command_shift, Key::V) {
+                command = Some("edit.clipboard_history");
+            } else if editor_focused && input.consume_key(command_mod, Key::B) {
+                command = Some("edit.match_bracket");
             } else if input.consume_key(command_shift, Key::F) {
                 command = Some("search.find_in_files");
             } else if input.consume_key(command_shift, Key::L) {
@@ -3074,9 +3683,9 @@ impl FerriteApp {
                 command = Some("bookmark.next");
             } else if input.consume_key(Modifiers::NONE, Key::F11) {
                 command = Some("view.fullscreen");
-            } else if input.consume_key(command_mod, Key::Z) {
+            } else if !editing_text_field && input.consume_key(command_mod, Key::Z) {
                 command = Some("edit.undo");
-            } else if input.consume_key(command_mod, Key::Y) {
+            } else if !editing_text_field && input.consume_key(command_mod, Key::Y) {
                 command = Some("edit.redo");
             } else if input.consume_key(command_mod, Key::S) {
                 command = Some("file.save");
@@ -3096,6 +3705,8 @@ impl FerriteApp {
                 command = Some("file.reload");
             } else if input.consume_key(command_mod, Key::D) {
                 command = Some("edit.duplicate_line");
+            } else if editor_focused && input.consume_key(command_mod, Key::J) {
+                command = Some("edit.join_lines");
             } else if input.consume_key(command_mod, Key::U) {
                 command = Some("edit.lower_case");
             } else if input.consume_key(command_mod, Key::Slash) {
@@ -3192,10 +3803,42 @@ impl PluginContext for FerriteApp {
 
 /// Writes a backup file atomically (sibling temp file + rename) so a crash
 /// during the write never leaves a truncated backup behind.
+#[cfg(test)]
 fn write_backup_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_backup_with(dir, name, |file| file.write_all(bytes))
+}
+
+/// Streams a document into a backup file without copying it into one buffer.
+fn write_backup_document(
+    dir: &Path,
+    name: &str,
+    document: &ferrite_core::Document,
+) -> std::io::Result<()> {
+    write_backup_with(dir, name, |file| {
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        document
+            .write_all_bytes(&mut writer)
+            .map_err(std::io::Error::other)?;
+        writer.flush()
+    })
+}
+
+fn write_backup_with(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&temp, bytes)?;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        write(&mut file)?;
+        file.sync_all()
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&temp, dir.join(name)) {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
@@ -3206,6 +3849,18 @@ fn write_backup_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()
 /// Computes the backup file name for a tab: a readable stem plus a stable
 /// hash of its file path (or title for untitled tabs) so two tabs with the
 /// same file name never collide.
+fn make_owner_writable(permissions: &mut std::fs::Permissions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        permissions.set_readonly(false);
+    }
+}
+
 fn backup_file_name(tab: &Tab) -> String {
     let key = match tab.editor.document().path() {
         Some(path) => format!("path:{}", path.to_string_lossy()),
@@ -3296,8 +3951,19 @@ impl eframe::App for FerriteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_window_close(ctx);
         self.handle_dropped_files(ctx);
+        self.poll_instance_requests(ctx);
+        self.poll_update_events(ctx);
         self.handle_explorer_shortcuts(ctx);
+        self.sync_split_state();
         self.handle_shortcuts(ctx);
+        self.check_external_changes();
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.remote.is_none() && tab.disk_stamp.is_some())
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         self.refresh_match_cache();
         self.show_menu_bar(ctx);
         if self.config.show_toolbar {
@@ -3323,16 +3989,29 @@ impl eframe::App for FerriteApp {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
-            .show(ctx, |ui| self.show_editor_view(ui));
+            .show(ctx, |ui| {
+                if self.split_view.is_some() {
+                    self.show_split_views(ui);
+                } else {
+                    self.show_editor_view(ui);
+                }
+            });
+        self.focus_split_pane_from_memory(ctx);
+        self.drain_tab_clipboard_events();
+        self.show_clipboard_history_dialog(ctx);
+        self.show_diff_window(ctx);
         self.show_palette_window(ctx);
         self.show_goto_window(ctx);
         self.show_preferences_window(ctx);
+        self.show_update_window(ctx);
         self.show_ssh_window(ctx);
         self.show_info_windows(ctx);
         self.show_run_console(ctx);
         self.show_entry_dialog(ctx);
         self.show_action_confirm_dialog(ctx);
         self.show_confirm_dialog(ctx);
+        self.show_external_change_dialog(ctx);
+        self.show_save_conflict_dialog(ctx);
         self.autosave_tick(ctx);
         self.refresh_window_title();
     }
@@ -3411,6 +4090,23 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.join("sample-1.bak")).expect("read"),
             b"data"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_document_backup_streams_identical_bytes() {
+        let dir = std::env::temp_dir().join(format!("ferrite-bk-paged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let source = dir.join("source.txt");
+        let body = "分页备份内容 line\n".repeat(2_000);
+        std::fs::write(&source, body.as_bytes()).expect("write source");
+        let doc = ferrite_core::Document::open_with_threshold(&source, 1).expect("paged open");
+        assert!(!doc.is_pristine_mapped());
+        write_backup_document(&dir, "paged.bak", &doc).expect("backup");
+        assert_eq!(
+            std::fs::read(dir.join("paged.bak")).expect("read backup"),
+            body.as_bytes()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -67,6 +67,13 @@ pub enum FerriteError {
     #[error("document has no file path; use save_as instead")]
     MissingPath,
 
+    /// The text contains characters that the target encoding cannot represent.
+    #[error("text contains characters that cannot be represented in {encoding}")]
+    Unencodable {
+        /// Display label of the target encoding.
+        encoding: &'static str,
+    },
+
     /// A line/column pair could not be resolved.
     #[error("column {column} is not a valid grapheme boundary on line {line}")]
     InvalidColumn {
@@ -99,6 +106,7 @@ impl FerriteError {
             Self::InvalidUtf8 { .. } => "invalid_utf8",
             Self::InvalidPattern(_) => "invalid_pattern",
             Self::MissingPath => "missing_path",
+            Self::Unencodable { .. } => "unencodable",
             Self::InvalidColumn { .. } => "invalid_column",
         }
     }

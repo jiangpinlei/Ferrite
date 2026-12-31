@@ -168,6 +168,10 @@ impl FerriteApp {
             self.explorer_clipboard = None;
             self.status_message = format!("正在移动远程 {name} → {dest}…");
         } else {
+            if is_dir && remote::remote_is_within(&dir, &source_path) {
+                self.status_message = "不能把远程文件夹复制到它自身内部".to_owned();
+                return;
+            }
             let password = self
                 .remote
                 .secret_for(&connection.location(&source_path))
@@ -461,6 +465,12 @@ impl FerriteApp {
                     && remote::remote_is_within(&dest_dir, path)
                 {
                     return Err("不能把文件夹移动到它自身内部".to_owned());
+                }
+                if kind == EntryDialogKind::CopyTo
+                    && is_dir
+                    && remote::remote_is_within(&dest_dir, path)
+                {
+                    return Err("不能把文件夹复制到它自身内部".to_owned());
                 }
                 let password = self
                     .remote

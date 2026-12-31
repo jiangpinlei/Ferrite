@@ -25,6 +25,10 @@ pub(crate) struct UndoEntry {
     pub(crate) kind: EditKind,
     pub(crate) group: u64,
     pub(crate) allow_coalesce: bool,
+    /// Logical editor state before this edit; restored by undo.
+    pub(crate) before_state: u64,
+    /// Logical editor state after this edit; restored by redo.
+    pub(crate) after_state: u64,
 }
 
 /// Undo and redo stacks.
@@ -44,12 +48,14 @@ impl UndoStack {
         before: Selection,
         after: Selection,
         kind: EditKind,
+        before_state: u64,
+        after_state: u64,
     ) {
         if record.is_noop() {
             return;
         }
         self.redo.clear();
-        if self.try_coalesce(&record, after, kind) {
+        if self.try_coalesce(&record, after, kind, after_state) {
             return;
         }
         let group = self.active_group;
@@ -60,6 +66,8 @@ impl UndoStack {
             kind,
             group,
             allow_coalesce: group == 0,
+            before_state,
+            after_state,
         });
     }
 
@@ -152,7 +160,13 @@ impl UndoStack {
         self.undo.push(entry);
     }
 
-    fn try_coalesce(&mut self, record: &EditRecord, after: Selection, kind: EditKind) -> bool {
+    fn try_coalesce(
+        &mut self,
+        record: &EditRecord,
+        after: Selection,
+        kind: EditKind,
+        after_state: u64,
+    ) -> bool {
         if self.active_group != 0 {
             return false;
         }
@@ -181,6 +195,7 @@ impl UndoStack {
                     len: prev.len.saturating_add(next.len),
                 });
                 last.after = after;
+                last.after_state = after_state;
                 true
             }
             EditKind::DeleteBackward => {
@@ -197,6 +212,7 @@ impl UndoStack {
                 // The coalesced entry keeps its original `before` selection;
                 // only the post-edit selection advances.
                 last.after = after;
+                last.after_state = after_state;
                 true
             }
             EditKind::DeleteForward => {
@@ -208,6 +224,7 @@ impl UndoStack {
                 }
                 last.record.removed.extend(record.removed.iter().copied());
                 last.after = after;
+                last.after_state = after_state;
                 true
             }
             EditKind::Other => false,

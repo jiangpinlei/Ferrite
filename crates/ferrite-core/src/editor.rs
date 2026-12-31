@@ -5,6 +5,7 @@
 //! logic. All offsets are UTF-8 byte offsets and are always kept on character
 //! boundaries.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -14,7 +15,13 @@ use crate::document::Document;
 use crate::encoding::Encoding;
 use crate::error::{FerriteError, Result};
 use crate::line_ending::LineEnding;
+use crate::search::{find_all, SearchOptions};
 use crate::undo::{EditKind, UndoStack};
+
+/// Lines scanned in each direction when looking for a matching bracket.
+const BRACKET_SCAN_LINES: usize = 2000;
+/// Byte cap on the window scanned for matching brackets.
+const BRACKET_SCAN_BYTES: usize = 256 * 1024;
 
 /// A selection defined by an anchor and a moving head (the caret).
 ///
@@ -129,6 +136,9 @@ pub enum Motion {
 pub struct Editor {
     document: Document,
     selection: Selection,
+    /// Additional cursors/selections created by multi-cursor editing
+    /// (for example "select next occurrence"); `selection` is the primary one.
+    extra_selections: Vec<Selection>,
     undo: UndoStack,
     dirty: bool,
     tab_width: usize,
@@ -138,6 +148,13 @@ pub struct Editor {
     desired_col: Option<usize>,
     revision: u64,
     last_edit_offset: usize,
+    /// Unique identity of the current text/metadata state, used to clear the
+    /// dirty flag when undo/redo returns to the last saved state.
+    state_id: u64,
+    next_state_id: u64,
+    /// State that was last written to disk, or 0 when the saved state is
+    /// unknown (for example, a dirty session buffer restored from a backup).
+    saved_state_id: u64,
 }
 
 impl Editor {
@@ -162,12 +179,29 @@ impl Editor {
         Ok(Self::from_document(Document::open(path)?))
     }
 
+    /// Opens a file, switching to on-demand paged reads at `paged_threshold`
+    /// bytes instead of keeping a live whole-file mapping.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Document::open_with_threshold`].
+    pub fn open_with_threshold(
+        path: impl AsRef<std::path::Path>,
+        paged_threshold: u64,
+    ) -> Result<Self> {
+        Ok(Self::from_document(Document::open_with_threshold(
+            path,
+            paged_threshold,
+        )?))
+    }
+
     /// Wraps an existing document in an editor with the caret at offset zero.
     #[must_use]
     pub fn from_document(document: Document) -> Self {
         Self {
             document,
             selection: Selection::caret(0),
+            extra_selections: Vec::new(),
             undo: UndoStack::default(),
             dirty: false,
             tab_width: 4,
@@ -177,7 +211,27 @@ impl Editor {
             desired_col: None,
             revision: 0,
             last_edit_offset: 0,
+            state_id: 1,
+            next_state_id: 2,
+            saved_state_id: 1,
         }
+    }
+
+    fn allocate_state_id(&mut self) -> u64 {
+        let id = self.next_state_id;
+        self.next_state_id = self.next_state_id.wrapping_add(1);
+        if self.next_state_id == 0 {
+            self.next_state_id = 1;
+        }
+        if self.next_state_id == id {
+            self.next_state_id = 2;
+        }
+        id
+    }
+
+    fn mark_state_changed(&mut self) {
+        self.state_id = self.allocate_state_id();
+        self.dirty = self.state_id != self.saved_state_id;
     }
 
     /// Returns the underlying document.
@@ -198,6 +252,301 @@ impl Editor {
         self.selection
     }
 
+    /// Returns every active selection (primary plus multi-cursor selections),
+    /// sorted by start offset.
+    #[must_use]
+    pub fn selections(&self) -> Vec<Selection> {
+        let mut all = self.extra_selections.clone();
+        all.push(self.selection);
+        all.sort_by_key(Selection::start);
+        all
+    }
+
+    /// Returns `true` when more than one cursor/selection is active.
+    #[must_use]
+    pub fn has_multiple_selections(&self) -> bool {
+        !self.extra_selections.is_empty()
+    }
+
+    /// Drops all secondary cursors, keeping the primary selection.
+    pub fn clear_extra_selections(&mut self) {
+        if !self.extra_selections.is_empty() {
+            self.extra_selections.clear();
+            self.undo.break_group();
+        }
+    }
+
+    /// Adds the next occurrence of the currently selected text (or of the
+    /// word under the caret when nothing is selected) as another cursor.
+    ///
+    /// Returns `true` when a selection was created or extended.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer and search errors.
+    pub fn select_next_occurrence(&mut self) -> Result<bool> {
+        if self.selection.is_empty() {
+            let Some(range) = self.word_range_at(self.caret()) else {
+                return Ok(false);
+            };
+            self.extra_selections.clear();
+            self.undo.break_group();
+            self.selection = Selection::new(range.start, range.end);
+            self.desired_col = None;
+            return Ok(true);
+        }
+        let primary_range = self.selection.range();
+        let bytes = self.document.slice(primary_range.clone())?;
+        let query =
+            String::from_utf8(bytes.into_owned()).map_err(|_| FerriteError::InvalidUtf8 {
+                offset: primary_range.start,
+            })?;
+        if query.is_empty() {
+            return Ok(false);
+        }
+        let existing: Vec<Range<usize>> =
+            self.selections().into_iter().map(|s| s.range()).collect();
+        let max_end = existing.iter().map(|range| range.end).max().unwrap_or(0);
+        let matches = find_all(
+            &self.document,
+            &query,
+            &SearchOptions {
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+        )?;
+        let overlaps = |candidate: &Range<usize>| {
+            existing.iter().any(|range| {
+                candidate.start < range.end && range.start < candidate.end
+                    || (candidate.is_empty() && candidate.start == range.start)
+            })
+        };
+        let next = matches
+            .iter()
+            .map(|found| found.range())
+            .filter(|range| !overlaps(range))
+            .min_by_key(|range| (range.start < max_end, range.start));
+        let Some(next) = next else {
+            return Ok(false);
+        };
+        self.extra_selections.push(self.selection);
+        self.extra_selections.sort_by_key(Selection::start);
+        self.selection = Selection::new(next.start, next.end);
+        self.desired_col = None;
+        self.undo.break_group();
+        Ok(true)
+    }
+
+    /// Replaces the selection set with the given non-overlapping ranges.
+    ///
+    /// Returns the number of selections actually installed (capped at
+    /// `max_selections`). Used by "select all matches".
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a range lies outside the document or on a
+    /// non-character boundary.
+    pub fn select_ranges(
+        &mut self,
+        ranges: &[Range<usize>],
+        max_selections: usize,
+    ) -> Result<usize> {
+        let len = self.document.len();
+        let mut accepted: Vec<Selection> = Vec::new();
+        for range in ranges {
+            if accepted.len() >= max_selections {
+                break;
+            }
+            if range.start > range.end || range.end > len {
+                return Err(FerriteError::OutOfBounds {
+                    start: range.start,
+                    end: range.end,
+                    len,
+                });
+            }
+            if !self.document.is_char_boundary(range.start) {
+                return Err(FerriteError::NotCharBoundary {
+                    offset: range.start,
+                    len,
+                });
+            }
+            if !self.document.is_char_boundary(range.end) {
+                return Err(FerriteError::NotCharBoundary {
+                    offset: range.end,
+                    len,
+                });
+            }
+            let selection = Selection::new(range.start, range.end);
+            if accepted
+                .last()
+                .is_some_and(|previous| previous.end() > selection.start())
+            {
+                continue;
+            }
+            accepted.push(selection);
+        }
+        let count = accepted.len();
+        if accepted.is_empty() {
+            self.extra_selections.clear();
+            return Ok(0);
+        }
+        self.selection = accepted.remove(accepted.len() - 1);
+        self.extra_selections = accepted;
+        self.desired_col = None;
+        self.undo.break_group();
+        Ok(count)
+    }
+
+    /// Finds the identifier-like word around `offset` (matching VS Code's
+    /// select-next behavior when no text is selected).
+    fn word_range_at(&self, offset: usize) -> Option<Range<usize>> {
+        let line = self.document.line_of_offset(offset);
+        let content = self.document.line_content_range(line).ok()?;
+        let text = self.document.read_line_text(line).ok()?;
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut local = offset.saturating_sub(content.start).min(text.len());
+        while local > 0 && !text.is_char_boundary(local) {
+            local -= 1;
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let probe = if local < text.len() {
+            chars
+                .iter()
+                .position(|(index, _)| *index == local)
+                .or_else(|| chars.iter().rposition(|(index, _)| *index < local))
+        } else {
+            chars.len().checked_sub(1)
+        }?;
+        let (_, ch) = chars[probe];
+        let word_index = if is_word(ch) {
+            probe
+        } else if probe > 0 && is_word(chars[probe - 1].1) {
+            probe - 1
+        } else {
+            return None;
+        };
+        let mut start_idx = word_index;
+        while start_idx > 0 && is_word(chars[start_idx - 1].1) {
+            start_idx -= 1;
+        }
+        let mut end_idx = word_index;
+        while end_idx + 1 < chars.len() && is_word(chars[end_idx + 1].1) {
+            end_idx += 1;
+        }
+        let start = content.start + chars[start_idx].0;
+        let end = content.start
+            + chars
+                .get(end_idx + 1)
+                .map_or(text.len(), |(index, _)| *index);
+        Some(start..end)
+    }
+
+    /// Returns the offset of the opening/closing bracket matching the one
+    /// adjacent to the caret (checking the byte at the caret first, then the
+    /// byte before it). Bracket types must match and nesting is respected.
+    #[must_use]
+    pub fn matching_bracket_pair(&self) -> Option<(usize, usize)> {
+        let document = &self.document;
+        let caret = self.caret();
+        let mut candidate: Option<(usize, u8)> = None;
+        for offset in [caret, caret.saturating_sub(1)] {
+            if offset >= document.len() {
+                continue;
+            }
+            if let Ok(slice) = document.slice(offset..offset.saturating_add(1)) {
+                if let Some(&byte) = slice.first() {
+                    if matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+                        candidate = Some((offset, byte));
+                        break;
+                    }
+                }
+            }
+        }
+        let (offset, byte) = candidate?;
+        let line = document.line_of_offset(offset);
+        let line_count = document.line_count();
+        let start_line = line.saturating_sub(BRACKET_SCAN_LINES);
+        let end_line = line
+            .saturating_add(BRACKET_SCAN_LINES)
+            .min(line_count.saturating_sub(1));
+        let scan_start = document.line_full_range(start_line).map_or(0, |r| r.start);
+        let mut scan_end = document
+            .line_full_range(end_line)
+            .map_or(document.len(), |r| r.end)
+            .min(document.len());
+        scan_end = scan_end
+            .min(scan_start.saturating_add(BRACKET_SCAN_BYTES))
+            .max(offset.saturating_add(1))
+            .min(document.len());
+        if scan_start >= scan_end || offset < scan_start || offset >= scan_end {
+            return None;
+        }
+        let slice = document.slice(scan_start..scan_end).ok()?;
+        let bytes: &[u8] = &slice;
+        let local = offset - scan_start;
+        let brackets_match = |open: u8, close: u8| {
+            matches!((open, close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
+        };
+        if matches!(byte, b'(' | b'[' | b'{') {
+            let mut depth = 1usize;
+            let mut index = local.saturating_add(1);
+            while index < bytes.len() {
+                let current = bytes[index];
+                if current == byte {
+                    depth = depth.saturating_add(1);
+                } else if brackets_match(byte, current) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((offset, scan_start + index));
+                    }
+                }
+                index += 1;
+            }
+        } else {
+            let mut depth = 1usize;
+            let mut index = local;
+            while index > 0 {
+                index -= 1;
+                let current = bytes[index];
+                if current == byte {
+                    depth = depth.saturating_add(1);
+                } else if brackets_match(current, byte) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((scan_start + index, offset));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Moves the caret to the matching bracket, if the caret is next to one.
+    /// Returns `true` when a jump occurred.
+    ///
+    /// # Errors
+    ///
+    /// Propagates caret placement errors.
+    pub fn jump_to_matching_bracket(&mut self) -> Result<bool> {
+        let Some((open, close)) = self.matching_bracket_pair() else {
+            return Ok(false);
+        };
+        let caret = self.caret();
+        let adjacent_open = caret == open || caret.saturating_sub(1) == open;
+        let adjacent_close = caret == close || caret.saturating_sub(1) == close;
+        let target = if adjacent_open && !adjacent_close {
+            close
+        } else if adjacent_close && !adjacent_open {
+            open
+        } else if caret <= open {
+            close
+        } else {
+            open
+        };
+        self.set_caret(target)?;
+        Ok(true)
+    }
+
     /// Returns the caret (selection head) offset.
     #[must_use]
     pub fn caret(&self) -> usize {
@@ -216,6 +565,13 @@ impl Editor {
     /// edits when the application closed come back marked as modified.
     pub fn set_dirty(&mut self, dirty: bool) {
         self.dirty = dirty;
+        if dirty {
+            // Unknown disk state: keep the document dirty across any undo/redo
+            // until it is explicitly saved again.
+            self.saved_state_id = 0;
+        } else {
+            self.saved_state_id = self.state_id;
+        }
     }
 
     /// Overrides the line ending used for newly inserted line breaks.
@@ -225,7 +581,7 @@ impl Editor {
     pub fn set_line_ending(&mut self, line_ending: LineEnding) {
         if self.document.line_ending() != line_ending {
             self.document.set_line_ending(line_ending);
-            self.dirty = true;
+            self.mark_state_changed();
         }
     }
 
@@ -236,7 +592,7 @@ impl Editor {
     pub fn set_encoding(&mut self, encoding: Encoding) {
         if self.document.encoding() != encoding {
             self.document.set_encoding(encoding);
-            self.dirty = true;
+            self.mark_state_changed();
         }
     }
 
@@ -358,6 +714,7 @@ impl Editor {
         if self.selection != Selection::new(anchor, head) {
             self.undo.break_group();
         }
+        self.extra_selections.clear();
         self.selection = Selection::new(anchor, head);
         self.desired_col = None;
         Ok(())
@@ -376,6 +733,7 @@ impl Editor {
     pub fn select_all(&mut self) {
         let len = self.document.len();
         self.undo.break_group();
+        self.extra_selections.clear();
         self.selection = Selection::new(0, len);
         self.desired_col = None;
     }
@@ -389,15 +747,33 @@ impl Editor {
         self.set_selection(range.start, range.end)
     }
 
-    /// Returns the selected text, or `None` when the selection is empty.
+    /// Returns the selected text, or `None` when the primary selection is
+    /// empty. With multiple cursors the selected fragments are joined with
+    /// newlines in document order.
     #[must_use]
     pub fn selected_text(&self) -> Option<String> {
-        if self.selection.is_empty() {
-            return None;
+        if self.extra_selections.is_empty() {
+            if self.selection.is_empty() {
+                return None;
+            }
+            let range = self.selection.range();
+            let bytes = self.document.slice(range).ok()?.into_owned();
+            return String::from_utf8(bytes).ok();
         }
-        let range = self.selection.range();
-        let bytes = self.document.slice(range).ok()?.into_owned();
-        String::from_utf8(bytes).ok()
+        let selections = self.selections();
+        let mut parts: Vec<String> = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if selection.is_empty() {
+                continue;
+            }
+            let bytes = self.document.slice(selection.range()).ok()?.into_owned();
+            parts.push(String::from_utf8(bytes).ok()?);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
     }
 
     /// Breaks the current undo coalescing group.
@@ -471,6 +847,7 @@ impl Editor {
         }
 
         self.desired_col = new_desired;
+        self.extra_selections.clear();
         let new_selection = if extend {
             Selection::new(self.selection.anchor, new_head)
         } else {
@@ -684,6 +1061,14 @@ impl Editor {
         if text.is_empty() {
             return Ok(());
         }
+        if self.has_multiple_selections() {
+            let edits = self
+                .selections()
+                .into_iter()
+                .map(|selection| (selection.range(), text.to_owned()))
+                .collect();
+            return self.replace_multi_edits(edits);
+        }
         let range = self.selection.range();
         let coalesce = self.selection.is_empty();
         self.apply_replace(range, text, EditKind::Insert, coalesce)
@@ -698,8 +1083,65 @@ impl Editor {
         if text.is_empty() {
             return Ok(());
         }
+        if self.has_multiple_selections() {
+            let edits = self
+                .selections()
+                .into_iter()
+                .map(|selection| (selection.range(), text.to_owned()))
+                .collect();
+            return self.replace_multi_edits(edits);
+        }
         let range = self.selection.range();
         self.apply_replace(range, text, EditKind::Other, false)
+    }
+
+    /// Applies one replacement per cursor and collapses every cursor after
+    /// its inserted text. `edits` must not overlap.
+    fn replace_multi_edits(&mut self, mut edits: Vec<(Range<usize>, String)>) -> Result<()> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        edits.sort_by_key(|(range, _)| range.start);
+        let refs: Vec<(Range<usize>, &str)> = edits
+            .iter()
+            .map(|(range, text)| (range.clone(), text.as_str()))
+            .collect();
+        self.replace_many(&refs)?;
+        let mut delta: isize = 0;
+        let mut new_selections = Vec::with_capacity(edits.len());
+        for (range, text) in &edits {
+            let start = (range.start as isize + delta).max(0) as usize;
+            let end = start.saturating_add(text.len());
+            new_selections.push(Selection::caret(end));
+            delta += text.len() as isize - (range.end.saturating_sub(range.start)) as isize;
+        }
+        self.assign_multi_selections(new_selections);
+        Ok(())
+    }
+
+    /// Installs `selections` as the active multi-cursor set, dropping exact
+    /// duplicates and making the last range the primary selection.
+    fn assign_multi_selections(&mut self, mut selections: Vec<Selection>) {
+        if selections.is_empty() {
+            self.extra_selections.clear();
+            return;
+        }
+        selections.sort_by_key(Selection::start);
+        let mut unique: Vec<Selection> = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if unique.last().is_some_and(|previous| {
+                previous.start() == selection.start() && previous.end() == selection.end()
+            }) {
+                continue;
+            }
+            unique.push(selection);
+        }
+        if let Some(primary) = unique.pop() {
+            self.selection = primary;
+        }
+        self.extra_selections = unique;
+        self.desired_col = None;
+        self.undo.break_group();
     }
 
     /// Replaces the entire document with `text` as a single undo step.
@@ -720,6 +1162,26 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn backspace(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            let ranges: Vec<Range<usize>> = self
+                .selections()
+                .into_iter()
+                .filter_map(|selection| {
+                    if !selection.is_empty() {
+                        Some(selection.range())
+                    } else {
+                        let caret = selection.head;
+                        (caret > 0).then(|| self.step_left(caret)..caret)
+                    }
+                })
+                .collect();
+            return self.replace_multi_edits(
+                ranges
+                    .into_iter()
+                    .map(|range| (range, String::new()))
+                    .collect(),
+            );
+        }
         if !self.selection.is_empty() {
             let range = self.selection.range();
             return self.apply_replace(range, "", EditKind::Other, false);
@@ -738,6 +1200,27 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn delete_forward(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            let ranges: Vec<Range<usize>> = self
+                .selections()
+                .into_iter()
+                .filter_map(|selection| {
+                    if !selection.is_empty() {
+                        Some(selection.range())
+                    } else {
+                        let caret = selection.head;
+                        let next = self.step_right(caret);
+                        (next > caret).then_some(caret..next)
+                    }
+                })
+                .collect();
+            return self.replace_multi_edits(
+                ranges
+                    .into_iter()
+                    .map(|range| (range, String::new()))
+                    .collect(),
+            );
+        }
         if !self.selection.is_empty() {
             let range = self.selection.range();
             return self.apply_replace(range, "", EditKind::Other, false);
@@ -762,6 +1245,21 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn insert_newline(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            let eol = self.document.line_ending().as_str().to_owned();
+            let mut edits = Vec::new();
+            for selection in self.selections() {
+                let range = selection.range();
+                let caret = selection.head.max(range.start);
+                let line = self.document.line_of_offset(caret);
+                let indent = self.indent_prefix(line, caret);
+                let mut text = String::with_capacity(eol.len() + indent.len());
+                text.push_str(&eol);
+                text.push_str(&indent);
+                edits.push((range, text));
+            }
+            return self.replace_multi_edits(edits);
+        }
         let range = self.selection.range();
         let caret = self.caret();
         let line = self.document.line_of_offset(caret);
@@ -849,6 +1347,14 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn insert_tab(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            let unit = if self.indent_with_tabs {
+                "\t".to_owned()
+            } else {
+                " ".repeat(self.tab_width.max(1))
+            };
+            return self.insert_text(&unit);
+        }
         if self.selection_spans_lines() {
             return self.indent_lines();
         }
@@ -870,6 +1376,15 @@ impl Editor {
     /// Propagates buffer errors.
     pub fn unindent_lines(&mut self) -> Result<()> {
         let (start_line, end_line) = self.selected_line_bounds();
+        let original = self.selection;
+        let had_selection = !original.is_empty();
+        let caret_line = self.document.line_of_offset(original.head);
+        let caret_col = self
+            .document
+            .line_col(original.head)
+            .map(|(_, col)| col)
+            .unwrap_or(0);
+        let mut caret_removed = 0usize;
         self.undo.begin_group();
         for line in (start_line..=end_line).rev() {
             let Ok(range) = self.document.line_content_range(line) else {
@@ -887,6 +1402,9 @@ impl Editor {
                     .count()
             };
             if remove > 0 {
+                if line == caret_line {
+                    caret_removed = remove;
+                }
                 let result = self.apply_replace(
                     range.start..range.start + remove,
                     "",
@@ -900,7 +1418,15 @@ impl Editor {
             }
         }
         self.undo.end_group();
-        self.reselect_lines(start_line, end_line)?;
+        if had_selection {
+            self.reselect_lines(start_line, end_line)?;
+        } else if let Ok(range) = self.document.line_content_range(caret_line) {
+            let target = range
+                .start
+                .saturating_add(caret_col.saturating_sub(caret_removed))
+                .min(range.end);
+            self.set_caret(target)?;
+        }
         Ok(())
     }
 
@@ -1234,6 +1760,19 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn sort_lines(&mut self, descending: bool) -> Result<()> {
+        self.sort_lines_inner(descending, false)
+    }
+
+    /// Sorts touched lines case-insensitively (ASCII and Unicode lowercasing).
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn sort_lines_case_insensitive(&mut self, descending: bool) -> Result<()> {
+        self.sort_lines_inner(descending, true)
+    }
+
+    fn sort_lines_inner(&mut self, descending: bool, case_insensitive: bool) -> Result<()> {
         let line_count = self.document.line_count();
         if line_count == 0 {
             return Ok(());
@@ -1268,13 +1807,24 @@ impl Editor {
         for line in start_line..=end_line {
             lines.push(self.document.read_line_text(line)?);
         }
-        lines.sort_by(|left, right| {
-            if descending {
-                right.cmp(left)
-            } else {
-                left.cmp(right)
-            }
-        });
+        if case_insensitive {
+            let mut keyed: Vec<(String, String)> = lines
+                .into_iter()
+                .map(|line| (line.to_lowercase(), line))
+                .collect();
+            keyed.sort_by(|left, right| {
+                if descending {
+                    right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
+                } else {
+                    left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+                }
+            });
+            lines = keyed.into_iter().map(|(_, line)| line).collect();
+        } else if descending {
+            lines.sort_by(|left, right| right.cmp(left));
+        } else {
+            lines.sort();
+        }
         let eol = self.document.line_ending().as_str();
         let mut new_text = lines.join(eol);
         if end_line + 1 < line_count {
@@ -1295,6 +1845,292 @@ impl Editor {
             self.set_caret(target)?;
         }
         Ok(())
+    }
+
+    /// Joins selected lines (or the caret line with the next line) into one,
+    /// trimming leading whitespace from continuation lines.
+    ///
+    /// Returns `false` when there is nothing to join.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn join_lines(&mut self) -> Result<bool> {
+        let line_count = self.document.line_count();
+        if line_count < 2 {
+            return Ok(false);
+        }
+        let had_selection = !self.selection.is_empty();
+        let (start_line, mut end_line) = if had_selection {
+            self.selected_line_bounds()
+        } else {
+            let line = self
+                .document
+                .line_of_offset(self.caret())
+                .min(line_count - 1);
+            (line, (line + 1).min(line_count - 1))
+        };
+        if had_selection {
+            if end_line == line_count - 1 && line_count > 1 {
+                if let Ok(text) = self.document.read_line_text(end_line) {
+                    if text.is_empty() {
+                        end_line = end_line.saturating_sub(1);
+                    }
+                }
+            }
+            if start_line >= end_line {
+                return Ok(false);
+            }
+        } else if start_line + 1 >= line_count {
+            return Ok(false);
+        }
+        let Ok(first_range) = self.document.line_content_range(start_line) else {
+            return Ok(false);
+        };
+        let span_end = if end_line + 1 < line_count {
+            self.document
+                .line_content_range(end_line + 1)
+                .map(|range| range.start)
+                .unwrap_or_else(|_| self.document.len())
+        } else {
+            self.document.len()
+        };
+        let mut joined = self.document.read_line_text(start_line)?;
+        for line in start_line + 1..=end_line {
+            let next = self.document.read_line_text(line)?;
+            joined.push_str(next.trim_start_matches([' ', '\t']));
+        }
+        let eol = self.document.line_ending().as_str();
+        let mut new_text = joined.clone();
+        if end_line + 1 < line_count {
+            new_text.push_str(eol);
+        }
+        let span_start = first_range.start;
+        self.replace_range(span_start..span_end, &new_text)?;
+        if had_selection {
+            self.set_selection(span_start, span_start + joined.len())?;
+        } else {
+            self.set_caret(span_start + joined.len())?;
+        }
+        Ok(true)
+    }
+
+    /// Removes duplicate lines within the selection, or the whole document
+    /// when the selection is collapsed. The first occurrence is kept.
+    ///
+    /// Returns the number of removed lines.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn remove_duplicate_lines(&mut self) -> Result<usize> {
+        let line_count = self.document.line_count();
+        if line_count == 0 {
+            return Ok(0);
+        }
+        let had_selection = !self.selection.is_empty();
+        let (start_line, mut end_line) = if had_selection {
+            self.selected_line_bounds()
+        } else {
+            (0, line_count.saturating_sub(1))
+        };
+        if end_line == line_count.saturating_sub(1) && line_count > 1 {
+            if let Ok(text) = self.document.read_line_text(end_line) {
+                if text.is_empty() {
+                    end_line = end_line.saturating_sub(1);
+                }
+            }
+        }
+        if start_line > end_line {
+            return Ok(0);
+        }
+        let Ok(first_range) = self.document.line_content_range(start_line) else {
+            return Ok(0);
+        };
+        let span_end = if end_line + 1 < line_count {
+            self.document
+                .line_content_range(end_line + 1)
+                .map(|range| range.start)
+                .unwrap_or_else(|_| self.document.len())
+        } else {
+            self.document.len()
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut kept: Vec<String> = Vec::new();
+        for line in start_line..=end_line {
+            let text = self.document.read_line_text(line)?;
+            if seen.insert(text.clone()) {
+                kept.push(text);
+            }
+        }
+        let total = end_line - start_line + 1;
+        let removed = total.saturating_sub(kept.len());
+        if removed == 0 {
+            return Ok(0);
+        }
+        if kept.is_empty() {
+            return Ok(0);
+        }
+        let new_end_line = start_line + kept.len() - 1;
+        let eol = self.document.line_ending().as_str();
+        let mut new_text = kept.join(eol);
+        if end_line + 1 < line_count {
+            new_text.push_str(eol);
+        }
+        let original_caret = self.document.line_col(self.caret()).ok();
+        self.replace_range(first_range.start..span_end, &new_text)?;
+        if had_selection {
+            self.reselect_lines(start_line, new_end_line)?;
+        } else if let Some((line, byte_col)) = original_caret {
+            let target_line = line.clamp(start_line, new_end_line);
+            let target = self
+                .document
+                .offset_at_line_col(target_line, byte_col)
+                .unwrap_or(first_range.start);
+            self.set_caret(target)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes leading spaces and tabs from every touched line.
+    ///
+    /// Returns the number of lines changed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn trim_leading_whitespace(&mut self) -> Result<usize> {
+        let line_count = self.document.line_count();
+        if line_count == 0 {
+            return Ok(0);
+        }
+        let (start_line, end_line) = if self.selection.is_empty() {
+            (0, line_count.saturating_sub(1))
+        } else {
+            self.selected_line_bounds()
+        };
+        let mut removals: Vec<Range<usize>> = Vec::new();
+        for line in start_line..=end_line {
+            let Ok(content) = self.document.line_content_range(line) else {
+                continue;
+            };
+            let Ok(text) = self.document.read_line_text(line) else {
+                continue;
+            };
+            let trimmed = text.trim_start_matches([' ', '\t']);
+            if trimmed.len() < text.len() {
+                removals.push(content.start..content.start + (text.len() - trimmed.len()));
+            }
+        }
+        if removals.is_empty() {
+            return Ok(0);
+        }
+        let count = removals.len();
+        let original = self.selection;
+        self.undo.begin_group();
+        let result = (|| -> Result<()> {
+            for range in removals.iter().rev() {
+                self.apply_replace(range.clone(), "", EditKind::Other, false)?;
+            }
+            Ok(())
+        })();
+        self.undo.end_group();
+        result?;
+        let anchor = remap_offset(original.anchor, &removals);
+        let head = remap_offset(original.head, &removals);
+        self.set_selection(anchor, head)?;
+        Ok(count)
+    }
+
+    /// Converts leading indentation on touched lines between tabs and spaces
+    /// using the editor's configured tab width.
+    ///
+    /// Returns the number of lines whose indentation changed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn convert_indentation(&mut self, use_tabs: bool) -> Result<usize> {
+        let line_count = self.document.line_count();
+        if line_count == 0 {
+            return Ok(0);
+        }
+        let had_selection = !self.selection.is_empty();
+        let (start_line, end_line) = if had_selection {
+            self.selected_line_bounds()
+        } else {
+            (0, line_count.saturating_sub(1))
+        };
+        let tab_width = self.tab_width.max(1);
+        let original_caret = self.document.line_col(self.caret()).ok();
+        let mut edits: Vec<(Range<usize>, String, usize, usize, usize)> = Vec::new();
+        for line in start_line..=end_line {
+            let Ok(content) = self.document.line_content_range(line) else {
+                continue;
+            };
+            let Ok(text) = self.document.read_line_text(line) else {
+                continue;
+            };
+            let leading_len = text.len() - text.trim_start_matches([' ', '\t']).len();
+            if leading_len == 0 {
+                continue;
+            }
+            let leading = &text[..leading_len];
+            let mut width = 0usize;
+            for ch in leading.chars() {
+                if ch == '\t' {
+                    width = (width / tab_width + 1) * tab_width;
+                } else {
+                    width = width.saturating_add(1);
+                }
+            }
+            let converted = if use_tabs {
+                let tabs = width / tab_width;
+                let spaces = width % tab_width;
+                let mut out = String::with_capacity(tabs + spaces);
+                out.extend(std::iter::repeat('\t').take(tabs));
+                out.extend(std::iter::repeat(' ').take(spaces));
+                out
+            } else {
+                " ".repeat(width)
+            };
+            if converted != leading {
+                let new_len = converted.len();
+                edits.push((
+                    content.start..content.start + leading_len,
+                    converted,
+                    line,
+                    leading_len,
+                    new_len,
+                ));
+            }
+        }
+        if edits.is_empty() {
+            return Ok(0);
+        }
+        let count = edits.len();
+        let refs: Vec<(Range<usize>, &str)> = edits
+            .iter()
+            .map(|(range, text, _, _, _)| (range.clone(), text.as_str()))
+            .collect();
+        self.replace_many(&refs)?;
+        if had_selection {
+            self.reselect_lines(start_line, end_line)?;
+        } else if let Some((line, byte_col)) = original_caret {
+            let new_col = match edits.iter().find(|(_, _, edited, _, _)| *edited == line) {
+                Some((_, _, _, old_lead, new_lead)) => {
+                    if byte_col >= *old_lead {
+                        byte_col - old_lead + new_lead
+                    } else {
+                        byte_col.min(*new_lead)
+                    }
+                }
+                None => byte_col,
+            };
+            let target = self.document.offset_at_line_col(line, new_col).unwrap_or(0);
+            self.set_caret(target)?;
+        }
+        Ok(count)
     }
 
     /// Removes trailing spaces and tabs from every line touched by the
@@ -1354,6 +2190,72 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn transform_selection_case(&mut self, upper: bool) -> Result<bool> {
+        self.transform_selection_with(|text| {
+            if upper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            }
+        })
+    }
+
+    /// Swaps the case of each selected character (upper ↔ lower).
+    ///
+    /// Returns `false` when there is no selection or the conversion leaves the
+    /// text unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn invert_selection_case(&mut self) -> Result<bool> {
+        self.transform_selection_with(|text| {
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if ch.is_uppercase() {
+                    out.extend(ch.to_lowercase());
+                } else if ch.is_lowercase() {
+                    out.extend(ch.to_uppercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        })
+    }
+
+    /// Converts selected text to proper case: the first letter of each word
+    /// is upper case and the rest lower case.
+    ///
+    /// Returns `false` when there is no selection or the conversion leaves the
+    /// text unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates buffer errors.
+    pub fn proper_selection_case(&mut self) -> Result<bool> {
+        self.transform_selection_with(|text| {
+            let mut out = String::with_capacity(text.len());
+            let mut word_start = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if word_start {
+                        out.extend(ch.to_uppercase());
+                    } else {
+                        out.extend(ch.to_lowercase());
+                    }
+                    word_start = false;
+                } else {
+                    out.push(ch);
+                    if ch != '\'' && ch != '\u{2019}' {
+                        word_start = true;
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    fn transform_selection_with(&mut self, transform: impl FnOnce(&str) -> String) -> Result<bool> {
         let range = self.selection.range();
         if range.is_empty() {
             return Ok(false);
@@ -1362,11 +2264,7 @@ impl Editor {
         let text = std::str::from_utf8(&bytes).map_err(|_| FerriteError::InvalidUtf8 {
             offset: range.start,
         })?;
-        let transformed = if upper {
-            text.to_uppercase()
-        } else {
-            text.to_lowercase()
-        };
+        let transformed = transform(text);
         if transformed == text {
             return Ok(false);
         }
@@ -1384,6 +2282,9 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn delete_word_backward(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            return self.backspace();
+        }
         if !self.selection.is_empty() {
             let range = self.selection.range();
             return self.apply_replace(range, "", EditKind::Other, false);
@@ -1406,6 +2307,9 @@ impl Editor {
     ///
     /// Propagates buffer errors.
     pub fn delete_word_forward(&mut self) -> Result<()> {
+        if self.has_multiple_selections() {
+            return self.delete_forward();
+        }
         if !self.selection.is_empty() {
             let range = self.selection.range();
             return self.apply_replace(range, "", EditKind::Other, false);
@@ -1517,14 +2421,26 @@ impl Editor {
             return Ok(());
         }
         let after = Selection::caret(start.saturating_add(text.len()));
+        let before_state = self.state_id;
+        let after_state = self.allocate_state_id();
         if coalesce {
-            self.undo.push(record, before, after, kind);
+            self.undo
+                .push(record, before, after, kind, before_state, after_state);
         } else {
             self.undo.break_group();
-            self.undo.push(record, before, after, EditKind::Other);
+            self.undo.push(
+                record,
+                before,
+                after,
+                EditKind::Other,
+                before_state,
+                after_state,
+            );
         }
+        self.extra_selections.clear();
         self.selection = after;
-        self.dirty = true;
+        self.state_id = after_state;
+        self.dirty = after_state != self.saved_state_id;
         self.desired_col = None;
         self.revision = self.revision.wrapping_add(1);
         self.last_edit_offset = start;
@@ -1552,12 +2468,20 @@ impl Editor {
             .map(|entry| entry.record.pos)
             .min()
             .unwrap_or(0);
+        // `entries` is newest-first, so the oldest edit's before-state is the
+        // state the whole group returns to.
+        let restored_state = entries
+            .last()
+            .map(|entry| entry.before_state)
+            .unwrap_or(self.state_id);
         for entry in entries {
             self.document.undo_record(&entry.record)?;
             self.selection = entry.before;
             self.undo.push_redo(entry);
         }
-        self.dirty = true;
+        self.extra_selections.clear();
+        self.state_id = restored_state;
+        self.dirty = self.state_id != self.saved_state_id;
         self.desired_col = None;
         self.revision = self.revision.wrapping_add(1);
         self.last_edit_offset = changed_at;
@@ -1582,12 +2506,20 @@ impl Editor {
             .map(|entry| entry.record.pos)
             .min()
             .unwrap_or(0);
+        // `entries` is oldest-first, so the newest edit's after-state is the
+        // final state of the redone group.
+        let restored_state = entries
+            .last()
+            .map(|entry| entry.after_state)
+            .unwrap_or(self.state_id);
         for entry in entries {
             self.document.redo_record(&entry.record)?;
             self.selection = entry.after;
             self.undo.push_undo(entry);
         }
-        self.dirty = true;
+        self.extra_selections.clear();
+        self.state_id = restored_state;
+        self.dirty = self.state_id != self.saved_state_id;
         self.desired_col = None;
         self.revision = self.revision.wrapping_add(1);
         self.last_edit_offset = changed_at;
@@ -1602,6 +2534,11 @@ impl Editor {
     /// Propagates errors from [`Document::save`].
     pub fn save(&mut self) -> Result<()> {
         self.document.save()?;
+        // Typing after a save must start a new undo step; otherwise undoing
+        // past the save point would merge into the pre-save edit and never
+        // return to the state that is on disk.
+        self.undo.break_group();
+        self.saved_state_id = self.state_id;
         self.dirty = false;
         Ok(())
     }
@@ -1613,6 +2550,8 @@ impl Editor {
     /// Propagates errors from [`Document::save_as`].
     pub fn save_as(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
         self.document.save_as(path)?;
+        self.undo.break_group();
+        self.saved_state_id = self.state_id;
         self.dirty = false;
         Ok(())
     }
@@ -1993,6 +2932,44 @@ mod tests {
         assert!(!editor.is_dirty());
         editor.insert_text("!").expect("insert");
         assert!(editor.is_dirty());
+
+        // Undoing back to the initial state clears the dirty flag again.
+        assert!(editor.undo().expect("undo"));
+        assert_eq!(text(&editor), "stable");
+        assert!(!editor.is_dirty());
+        assert!(editor.redo().expect("redo"));
+        assert!(editor.is_dirty());
+    }
+
+    #[test]
+    fn dirty_flag_returns_to_saved_state_after_save_and_undo() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrite-editor-savepoint-{}.txt",
+            std::process::id()
+        ));
+        let mut editor = Editor::from_text("base");
+        editor.set_caret(4).expect("caret at end");
+        editor.insert_text(" one").expect("first edit");
+        editor.save_as(&path).expect("save as");
+        assert!(!editor.is_dirty());
+        editor.insert_text(" two").expect("second edit");
+        assert!(editor.is_dirty());
+        // Undo to the saved state: clean. Redo: dirty again.
+        assert!(editor.undo().expect("undo to save point"));
+        assert_eq!(text(&editor), "base one");
+        assert!(!editor.is_dirty());
+        assert!(editor.redo().expect("redo past save point"));
+        assert!(editor.is_dirty());
+        // A new edit after undoing away from the save point is never clean.
+        assert!(editor.undo().expect("undo again"));
+        assert!(!editor.is_dirty());
+        editor.set_caret(0).expect("caret");
+        editor.insert_text("X").expect("branch edit");
+        assert!(editor.is_dirty());
+        assert!(editor.undo().expect("undo branch"));
+        assert_eq!(text(&editor), "base one");
+        assert!(!editor.is_dirty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2183,6 +3160,122 @@ mod tests {
     }
 
     #[test]
+    fn join_lines_collapsed_and_selection() {
+        let mut editor = Editor::from_text("alpha\n    beta\n gamma\ndelta\n");
+        editor.set_caret(2).expect("caret on first line");
+        assert!(editor.join_lines().expect("join collapsed"));
+        assert_eq!(text(&editor), "alphabeta\n gamma\ndelta\n");
+        assert_eq!(editor.caret(), 9);
+        // Selecting lines ending at a trailing newline keeps the final newline.
+        editor.select_all();
+        assert!(editor.join_lines().expect("join all"));
+        assert_eq!(text(&editor), "alphabetagammadelta\n");
+        assert!(editor.undo().expect("undo join"));
+        assert_eq!(text(&editor), "alphabeta\n gamma\ndelta\n");
+        // Joining on the last line is a no-op.
+        editor.set_caret(text(&editor).len()).expect("caret at end");
+        assert!(!editor.join_lines().expect("nothing to join"));
+    }
+
+    #[test]
+    fn remove_duplicate_lines_keeps_first_and_trailing_newline() {
+        let mut editor = Editor::from_text("b\na\nb\n\nc\na\n");
+        let removed = editor.remove_duplicate_lines().expect("dedupe");
+        assert_eq!(removed, 2);
+        assert_eq!(text(&editor), "b\na\n\nc\n");
+        assert!(editor.undo().expect("undo dedupe"));
+        assert_eq!(text(&editor), "b\na\nb\n\nc\na\n");
+        // Already unique is a no-op without creating undo history.
+        let mut unique = Editor::from_text("a\nb\n");
+        assert_eq!(unique.remove_duplicate_lines().expect("unique"), 0);
+        assert_eq!(unique.undo_depth(), 0);
+    }
+
+    #[test]
+    fn case_insensitive_sort_and_indentation_conversion() {
+        let mut editor = Editor::from_text("b\nA\nc\na\nB\n");
+        editor
+            .sort_lines_case_insensitive(false)
+            .expect("ci sort asc");
+        assert_eq!(text(&editor), "A\na\nB\nb\nc\n");
+        editor
+            .sort_lines_case_insensitive(true)
+            .expect("ci sort desc");
+        assert_eq!(text(&editor), "c\nb\nB\na\nA\n");
+
+        let mut indented = Editor::from_text("    one\n\ttwo\n  three\nplain");
+        indented.set_tab_width(4);
+        assert_eq!(indented.convert_indentation(false).expect("to spaces"), 1);
+        assert_eq!(text(&indented), "    one\n    two\n  three\nplain");
+        assert_eq!(indented.convert_indentation(true).expect("to tabs"), 2);
+        assert_eq!(text(&indented), "\tone\n\ttwo\n  three\nplain");
+    }
+
+    #[test]
+    fn trim_leading_whitespace_and_proper_invert_case() {
+        let mut editor = Editor::from_text("  a\n\tb\nc  \n");
+        assert_eq!(editor.trim_leading_whitespace().expect("trim lead"), 2);
+        assert_eq!(text(&editor), "a\nb\nc  \n");
+        assert!(editor.undo().expect("undo trim lead"));
+        assert_eq!(text(&editor), "  a\n\tb\nc  \n");
+
+        let mut case_editor = Editor::from_text("don't STOP hello_world 42abc");
+        case_editor.select_all();
+        assert!(case_editor.proper_selection_case().expect("proper"));
+        assert_eq!(text(&case_editor), "Don't Stop Hello_World 42abc");
+        assert!(case_editor.invert_selection_case().expect("invert"));
+        assert_eq!(text(&case_editor), "dON'T sTOP hELLO_wORLD 42ABC");
+    }
+
+    #[test]
+    fn select_next_occurrence_builds_multi_cursor_and_edits_all() {
+        let mut editor = Editor::from_text("foo bar foo\nfoo end");
+        editor.set_caret(1).expect("caret inside foo");
+        assert!(editor.select_next_occurrence().expect("select word"));
+        assert_eq!(editor.selected_text().as_deref(), Some("foo"));
+        assert!(editor.select_next_occurrence().expect("next occurrence"));
+        assert_eq!(editor.selections().len(), 2);
+        assert!(editor.select_next_occurrence().expect("third occurrence"));
+        assert_eq!(editor.selections().len(), 3);
+        assert!(!editor.select_next_occurrence().expect("no more"));
+        editor.insert_text("Z").expect("replace all");
+        assert_eq!(text(&editor), "Z bar Z\nZ end");
+        assert_eq!(editor.selections().len(), 3);
+        assert!(editor.undo().expect("undo multi edit"));
+        assert_eq!(text(&editor), "foo bar foo\nfoo end");
+        assert!(!editor.has_multiple_selections());
+    }
+
+    #[test]
+    fn multi_cursor_backspace_and_newline_handle_each_caret() {
+        let mut editor = Editor::from_text("ab\ncd");
+        editor.select_ranges(&[0..1, 3..4], 10).expect("ranges");
+        editor.backspace().expect("delete both");
+        assert_eq!(text(&editor), "b\nd");
+        let mut lines = Editor::from_text("a\nb");
+        lines.select_ranges(&[1..1, 3..3], 10).expect("carets");
+        lines.insert_newline().expect("newline each");
+        assert_eq!(text(&lines), "a\n\nb\n");
+    }
+
+    #[test]
+    fn bracket_jump_moves_between_matching_brackets() {
+        let mut editor = Editor::from_text("let x = (a + [b]) + c;");
+        editor.set_caret(8).expect("at open paren");
+        assert!(editor.jump_to_matching_bracket().expect("jump close"));
+        assert_eq!(editor.caret(), 16);
+        assert!(editor.jump_to_matching_bracket().expect("jump open"));
+        assert_eq!(editor.caret(), 8);
+        editor
+            .set_caret(14)
+            .expect("just after open square bracket");
+        assert!(editor.jump_to_matching_bracket().expect("nested jump"));
+        assert_eq!(editor.caret(), 15);
+        let mut plain = Editor::from_text("plain");
+        assert!(!plain.jump_to_matching_bracket().expect("no bracket"));
+    }
+
+    #[test]
     fn delete_word_shortcuts_remove_adjacent_words() {
         let mut editor = Editor::from_text("alpha beta gamma");
         editor.set_caret(11).expect("after beta and its space");
@@ -2248,6 +3341,14 @@ mod tests {
         tabs.unindent_lines().expect("unindent lines");
         assert_eq!(text(&tabs), "\talpha\nbeta");
         assert_eq!(tabs.indent_unit(), "\t");
+
+        // Unindenting with a collapsed caret must not select the whole line.
+        let mut single = Editor::from_text("    alpha");
+        single.set_caret(7).expect("caret after in");
+        single.unindent_lines().expect("unindent single");
+        assert_eq!(text(&single), "alpha");
+        assert_eq!(single.caret(), 3);
+        assert!(single.selection().is_empty());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use eframe::egui::{
 use ferrite_core::{Encoding, LineEnding};
 
 use crate::app::{
-    ConfirmDialog, EntryDialogKind, EntryTarget, FerriteApp, FindTab, PrefTab, SearchHit,
+    ConfirmDialog, DiffKind, EntryDialogKind, EntryTarget, FerriteApp, FindTab, PrefTab, SearchHit,
     SearchMode,
 };
 use crate::commands;
@@ -35,6 +35,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("跳转到行", "Ctrl+G"),
     ("命令面板", "Ctrl+Shift+P"),
     ("复制当前行 / 删除当前行", "Ctrl+D / Ctrl+Shift+L"),
+    ("合并所选行", "Ctrl+J"),
+    ("选中下一处相同文本（多光标）", "Ctrl+Shift+D"),
+    ("跳转到匹配括号", "Ctrl+B"),
+    ("剪贴板历史", "Ctrl+Shift+V"),
     ("上移 / 下移行", "Ctrl+Shift+↑ / Ctrl+Shift+↓"),
     ("切换行注释", "Ctrl+/"),
     ("折叠 / 展开当前块", "Ctrl+Shift+[ 或行号右侧折叠槽"),
@@ -73,6 +77,23 @@ const ENCODINGS: [Encoding; 9] = [
 
 /// All selectable line endings, in status-bar order.
 const LINE_ENDINGS: [LineEnding; 3] = [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr];
+
+/// Builds a one-line preview of a clipboard entry for the history panel.
+fn clipboard_preview(text: &str) -> String {
+    let flattened = text
+        .replace("\r\n", " ⏎ ")
+        .replace(['\n', '\r'], " ⏎ ")
+        .replace('\t', "    ");
+    let mut preview: String = flattened.chars().take(90).collect();
+    if flattened.chars().count() > 90 {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        "（空白）".to_owned()
+    } else {
+        preview
+    }
+}
 
 /// Toolbar entries: `(icon, command id, tooltip, toggle state)`.
 const TOOLBAR: &[(Icon, &str, &str, ToolbarState)] = &[
@@ -411,6 +432,7 @@ impl FerriteApp {
                     ui.menu_button("帮助", |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         menu_command(ui, self, "help.shortcuts");
+                        menu_command(ui, self, "help.check_update");
                         menu_command(ui, self, "help.about");
                     });
                 });
@@ -425,7 +447,11 @@ impl FerriteApp {
             menu_command(ui, self, "file.open_folder");
             menu_command(ui, self, "file.open_ssh");
             menu_command(ui, self, "file.reload");
+            menu_command(ui, self, "file.reopen_closed");
             menu_command(ui, self, "file.run");
+            menu_command(ui, self, "file.compare_with_disk");
+            menu_command(ui, self, "file.repair_associations");
+            menu_command(ui, self, "file.default_apps_settings");
             ui.separator();
             menu_command(ui, self, "file.save");
             menu_command(ui, self, "file.save_as");
@@ -454,22 +480,34 @@ impl FerriteApp {
             menu_command(ui, self, "edit.copy");
             menu_command(ui, self, "edit.paste");
             menu_command(ui, self, "edit.delete");
+            menu_command(ui, self, "edit.clipboard_history");
             menu_command(ui, self, "edit.select_all");
             menu_toggle(ui, self, "edit.toggle_column_mode", self.column_mode);
+            menu_command(ui, self, "edit.select_next_occurrence");
+            menu_command(ui, self, "edit.match_bracket");
             ui.separator();
             menu_command(ui, self, "edit.duplicate_line");
             menu_command(ui, self, "edit.delete_line");
             menu_command(ui, self, "edit.move_line_up");
             menu_command(ui, self, "edit.move_line_down");
+            menu_command(ui, self, "edit.join_lines");
+            menu_command(ui, self, "edit.remove_duplicate_lines");
             menu_command(ui, self, "edit.toggle_comment");
             ui.separator();
             menu_command(ui, self, "edit.indent");
             menu_command(ui, self, "edit.unindent");
+            menu_command(ui, self, "edit.indent_to_spaces");
+            menu_command(ui, self, "edit.indent_to_tabs");
             menu_command(ui, self, "edit.upper_case");
             menu_command(ui, self, "edit.lower_case");
+            menu_command(ui, self, "edit.invert_case");
+            menu_command(ui, self, "edit.proper_case");
             menu_command(ui, self, "edit.trim_trailing_whitespace");
+            menu_command(ui, self, "edit.trim_leading_whitespace");
             menu_command(ui, self, "edit.sort_lines_asc");
             menu_command(ui, self, "edit.sort_lines_desc");
+            menu_command(ui, self, "edit.sort_lines_ci_asc");
+            menu_command(ui, self, "edit.sort_lines_ci_desc");
             ui.separator();
             menu_command(ui, self, "edit.fold_toggle");
             menu_command(ui, self, "edit.fold_all");
@@ -555,6 +593,7 @@ impl FerriteApp {
                 "view.toggle_workspace",
                 self.config.show_workspace || self.config.show_remote_explorer,
             );
+            menu_toggle(ui, self, "view.split_toggle", self.split_view.is_some());
             ui.separator();
             menu_command(ui, self, "view.zoom_in");
             menu_command(ui, self, "view.zoom_out");
@@ -1471,6 +1510,207 @@ impl FerriteApp {
     // Find / replace dialog
     // ------------------------------------------------------------------
 
+    /// Draws the clipboard history window: click an entry to paste it, or
+    /// re-copy / delete individual entries.
+    pub(crate) fn show_clipboard_history_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_clipboard_history {
+            return;
+        }
+        let palette = self.palette;
+        let entries = self.clipboard_history.clone();
+        let mut open = true;
+        let mut paste_index: Option<usize> = None;
+        let mut copy_index: Option<usize> = None;
+        let mut delete_index: Option<usize> = None;
+        let mut clear_all = false;
+        egui::Window::new("剪贴板历史")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("最近 {} 条复制/剪切内容", entries.len()))
+                            .size(STATUS_FONT_SIZE)
+                            .color(palette.tab_inactive_fg),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if flat_button(ui, &palette, "清空历史", false, !entries.is_empty())
+                            .clicked()
+                        {
+                            clear_all = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new("暂无记录。复制或剪切文本后会自动出现在这里。")
+                            .color(palette.tab_inactive_fg),
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (index, entry) in entries.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let preview = clipboard_preview(entry);
+                                let response = ui.add_sized(
+                                    [ui.available_width() - 150.0, 22.0],
+                                    egui::Button::new(
+                                        RichText::new(preview).monospace().color(palette.fg),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                                );
+                                if response
+                                    .on_hover_text(format!(
+                                        "{} 字符 · 点击粘贴到当前文档",
+                                        entry.chars().count()
+                                    ))
+                                    .clicked()
+                                {
+                                    paste_index = Some(index);
+                                }
+                                if flat_button(ui, &palette, "复制", false, true).clicked() {
+                                    copy_index = Some(index);
+                                }
+                                if flat_button(ui, &palette, "删除", false, true).clicked() {
+                                    delete_index = Some(index);
+                                }
+                            });
+                        }
+                    });
+            });
+        if !open {
+            self.show_clipboard_history = false;
+        }
+        if clear_all {
+            self.clipboard_history.clear();
+        }
+        if let Some(index) = delete_index {
+            if index < self.clipboard_history.len() {
+                self.clipboard_history.remove(index);
+            }
+        }
+        if let Some(index) = copy_index {
+            if let Some(text) = self.clipboard_history.get(index).cloned() {
+                ctx.copy_text(text.clone());
+                self.record_clipboard_text(&text);
+            }
+        }
+        if let Some(index) = paste_index {
+            if let Some(text) = self.clipboard_history.get(index).cloned() {
+                self.paste_clipboard_entry(&text);
+                self.show_clipboard_history = false;
+            }
+        }
+    }
+
+    /// Draws the side-by-side disk comparison window.
+    pub(crate) fn show_diff_window(&mut self, ctx: &egui::Context) {
+        let Some(diff) = self.diff_view.as_ref() else {
+            return;
+        };
+        let palette = self.palette;
+        let title = diff.title.clone();
+        let message = diff.message.clone();
+        let added = diff.added;
+        let removed = diff.removed;
+        let rows = diff.rows.clone();
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([1000.0, 620.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "磁盘版本  →  当前文档   新增 {added} 行 · 删除 {removed} 行"
+                        ))
+                        .strong()
+                        .color(palette.fg),
+                    );
+                });
+                if let Some(message) = &message {
+                    ui.label(
+                        RichText::new(message)
+                            .size(STATUS_FONT_SIZE)
+                            .color(palette.tab_inactive_fg),
+                    );
+                }
+                ui.separator();
+                let column_width = ((ui.available_width() - 12.0) * 0.5).max(160.0);
+                let added_bg = Color32::from_rgba_unmultiplied(60, 150, 90, 34);
+                let removed_bg = Color32::from_rgba_unmultiplied(190, 70, 70, 38);
+                egui::ScrollArea::both()
+                    .id_salt("ferrite_diff_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row in &rows {
+                            let old_text = match row.old_line {
+                                Some(line) => format!("{line:>5}  {}", row.old_text),
+                                None => String::new(),
+                            };
+                            let new_text = match row.new_line {
+                                Some(line) => format!("{line:>5}  {}", row.new_text),
+                                None => String::new(),
+                            };
+                            ui.horizontal(|ui| {
+                                let old_fill = match row.kind {
+                                    DiffKind::Removed => removed_bg,
+                                    _ => Color32::TRANSPARENT,
+                                };
+                                let new_fill = match row.kind {
+                                    DiffKind::Added => added_bg,
+                                    _ => Color32::TRANSPARENT,
+                                };
+                                let old_color = match row.kind {
+                                    DiffKind::Removed => palette.error,
+                                    _ => palette.fg,
+                                };
+                                let new_color = match row.kind {
+                                    DiffKind::Added => Color32::from_rgb(110, 190, 130),
+                                    _ => palette.fg,
+                                };
+                                egui::Frame::none()
+                                    .fill(old_fill)
+                                    .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(column_width);
+                                        ui.label(
+                                            RichText::new(old_text)
+                                                .monospace()
+                                                .size(STATUS_FONT_SIZE)
+                                                .color(old_color),
+                                        );
+                                    });
+                                ui.add_space(6.0);
+                                egui::Frame::none()
+                                    .fill(new_fill)
+                                    .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(column_width);
+                                        ui.label(
+                                            RichText::new(new_text)
+                                                .monospace()
+                                                .size(STATUS_FONT_SIZE)
+                                                .color(new_color),
+                                        );
+                                    });
+                            });
+                        }
+                    });
+            });
+        if !open {
+            self.diff_view = None;
+        }
+    }
+
     /// Draws the floating find/replace dialog when open. The tab strip doubles
     /// as the dialog's title bar and drag handle; the dialog stays inside the
     /// main window and remembers its position while the app runs.
@@ -1493,10 +1733,18 @@ impl FerriteApp {
         let dialog_focused = self.search.field_focused;
         let screen = ctx.screen_rect();
         let outer_width = FIND_DIALOG_WIDTH + 16.0;
-        let default_pos = pos2(
-            (screen.center().x - outer_width * 0.5).max(screen.left() + 16.0),
-            (screen.top() + 88.0).max(screen.top() + 16.0),
-        );
+        let pinned = self.search.pinned;
+        let default_pos = if pinned {
+            pos2(
+                (screen.center().x - outer_width * 0.5).max(screen.left() + 16.0),
+                screen.top() + 8.0,
+            )
+        } else {
+            pos2(
+                (screen.center().x - outer_width * 0.5).max(screen.left() + 16.0),
+                (screen.top() + 88.0).max(screen.top() + 16.0),
+            )
+        };
         let frame = egui::Frame::none()
             .fill(palette.chrome_bg)
             .stroke(Stroke::new(1.0_f32, palette.separator))
@@ -1509,447 +1757,411 @@ impl FerriteApp {
             })
             .inner_margin(egui::Margin::same(8.0));
         let popup_was_open = ctx.memory(|memory| memory.any_popup_open());
-        let area = egui::Area::new(egui::Id::new("ferrite_find_dialog"))
+        let area_builder = egui::Area::new(egui::Id::new("ferrite_find_dialog"))
             .order(egui::Order::Middle)
-            .movable(true)
-            .default_pos(default_pos)
-            .show(ctx, |ui| {
-                // Swallow clicks on the dialog background so they never reach
-                // the editor underneath; widgets added later still take input.
-                let _background = ui.interact(
-                    ui.max_rect(),
-                    egui::Id::new("ferrite_find_dialog_bg"),
-                    Sense::click(),
-                );
-                frame.show(ui, |ui| {
-                    ui.set_width(FIND_DIALOG_WIDTH);
-                    flat_widgets(ui, &palette);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+            .movable(!pinned);
+        let area_builder = if pinned {
+            area_builder.fixed_pos(default_pos)
+        } else {
+            area_builder.default_pos(default_pos)
+        };
+        let area = area_builder.show(ctx, |ui| {
+            // Swallow clicks on the dialog background so they never reach
+            // the editor underneath; widgets added later still take input.
+            let _background = ui.interact(
+                ui.max_rect(),
+                egui::Id::new("ferrite_find_dialog_bg"),
+                Sense::click(),
+            );
+            frame.show(ui, |ui| {
+                ui.set_width(FIND_DIALOG_WIDTH);
+                flat_widgets(ui, &palette);
+                ui.spacing_mut().item_spacing.y = 3.0;
 
-                    // Tab strip doubling as the dialog title bar.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for tab in FindTab::ALL {
-                            let active = self.search.tab == tab;
-                            if find_tab_button(ui, &palette, tab.label(), active).clicked()
-                                && !active
-                            {
-                                self.search.tab = tab;
-                                self.search.message = None;
-                                if tab == FindTab::FindFiles {
-                                    self.default_find_files_folder();
-                                    self.find_files.message = None;
-                                }
-                            }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Self::icon_button(
-                                ui,
-                                &palette,
-                                Icon::Close,
-                                "关闭 (Esc)",
-                                false,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                close = true;
-                            }
-                        });
-                    });
-
-                    let tab = self.search.tab;
-
-                    // Query row.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        form_label(ui, "查找目标：", &palette);
-                        let response = ui.add(
-                            TextEdit::singleline(&mut self.search.query)
-                                .id(query_id)
-                                .desired_width(FIND_FIELD_WIDTH)
-                                .margin(egui::Margin::symmetric(5.0, 2.0))
-                                .hint_text("要查找的文本"),
-                        );
-                        if response.changed() {
-                            self.search.scope = None;
-                            self.search.results.clear();
-                            self.search.results_title = None;
+                // Tab strip doubling as the dialog title bar.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for tab in FindTab::ALL {
+                        let active = self.search.tab == tab;
+                        if find_tab_button(ui, &palette, tab.label(), active).clicked() && !active {
+                            self.search.tab = tab;
+                            self.search.message = None;
                             if tab == FindTab::FindFiles {
-                                self.find_files.hits.clear();
-                                self.find_files.errors.clear();
+                                self.default_find_files_folder();
                                 self.find_files.message = None;
                             }
                         }
-                        if std::mem::take(&mut self.search.focus_query) {
-                            response.request_focus();
-                        }
-                        if let Some(entry) = history_menu(ui, &palette, &self.search.query_history)
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Self::icon_button(ui, &palette, Icon::Close, "关闭 (Esc)", false, true)
+                            .clicked()
                         {
-                            self.search.query = entry;
-                            self.search.scope = None;
+                            close = true;
                         }
-                        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            match tab {
-                                FindTab::Find | FindTab::Replace => self.find_step(true),
-                                FindTab::Mark => self.mark_all_matches(),
-                                FindTab::FindFiles => run_search = true,
-                            }
-                            response.request_focus();
-                        }
-                    });
-
-                    // Replacement row (replace tab and folder replace).
-                    if matches!(tab, FindTab::Replace | FindTab::FindFiles) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            form_label(ui, "替换为：  ", &palette);
-                            let response = ui.add(
-                                TextEdit::singleline(&mut self.search.replacement)
-                                    .id(replace_id)
-                                    .desired_width(FIND_FIELD_WIDTH)
-                                    .margin(egui::Margin::symmetric(5.0, 2.0))
-                                    .hint_text("替换文本（$1 引用、\\n \\t 等）"),
-                            );
-                            if let Some(entry) =
-                                history_menu(ui, &palette, &self.search.replace_history)
-                            {
-                                self.search.replacement = entry;
-                            }
-                            if tab == FindTab::Replace
-                                && response.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter))
-                            {
-                                self.replace_step();
-                                response.request_focus();
-                            }
-                        });
-                    }
-
-                    // Folder row.
-                    if tab == FindTab::FindFiles {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            form_label(ui, "文件夹：  ", &palette);
-                            let folder = self
-                                .find_files
-                                .folder
-                                .as_ref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "尚未选择".to_owned());
-                            ui.add_sized(
-                                [FIND_FIELD_WIDTH + 22.0, 18.0],
-                                egui::Label::new(
-                                    RichText::new(folder)
-                                        .size(STATUS_FONT_SIZE)
-                                        .color(palette.fg),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    }
-
-                    // Checkbox options.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        check_chip(
+                        if flat_button(
                             ui,
                             &palette,
-                            "反向查找",
-                            "查找下一个时向文档开头方向查找",
-                            &mut self.search.backward,
-                            true,
-                        );
-                        check_chip(
-                            ui,
-                            &palette,
-                            "全字匹配",
-                            "只匹配完整单词",
-                            &mut self.search.whole_word,
-                            true,
-                        );
-                        check_chip(
-                            ui,
-                            &palette,
-                            "匹配大小写",
-                            "区分大小写",
-                            &mut self.search.case_sensitive,
-                            true,
-                        );
-                        check_chip(
-                            ui,
-                            &palette,
-                            "循环查找",
-                            "到达末尾后从头继续",
-                            &mut self.search.wrap_around,
-                            true,
-                        );
-                        if check_chip(
-                            ui,
-                            &palette,
-                            "选取范围内",
-                            "只在当前选中的文本中查找/替换/计数",
-                            &mut self.search.in_selection,
+                            if pinned { "取消置顶" } else { "置顶" },
+                            false,
                             true,
                         )
+                        .on_hover_text("将查找栏固定在窗口顶部")
                         .clicked()
                         {
-                            self.search.scope = if self.search.in_selection {
-                                self.active_selection_range()
-                            } else {
-                                None
-                            };
-                            if self.search.in_selection && self.search.scope.is_none() {
-                                self.search.message = Some("请先选中要在其中查找的文本".to_owned());
-                            } else {
-                                self.search.message = None;
-                            }
+                            self.search.pinned = !self.search.pinned;
                         }
                     });
+                });
 
-                    // Search mode row.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        form_label(ui, "查找模式：", &palette);
-                        for mode in SearchMode::ALL {
-                            let selected = self.search.mode == mode;
-                            let tooltip = match mode {
-                                SearchMode::Normal => "普通：按字面文本查找",
-                                SearchMode::Extended => {
-                                    "扩展：支持 \\n \\r \\t \\0 \\\\ \\xHH \\u{...} 转义"
-                                }
-                                SearchMode::Regex => "正则表达式：支持 $1 / ${name} 替换引用",
-                            };
-                            if radio_chip(ui, &palette, mode.label(), tooltip, selected).clicked()
-                                && !selected
-                            {
-                                self.search.mode = mode;
-                                self.search.scope = None;
-                            }
+                let tab = self.search.tab;
+
+                // Query row.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    form_label(ui, "查找目标：", &palette);
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.search.query)
+                            .id(query_id)
+                            .desired_width(FIND_FIELD_WIDTH)
+                            .margin(egui::Margin::symmetric(5.0, 2.0))
+                            .hint_text("要查找的文本"),
+                    );
+                    if response.changed() {
+                        self.search.scope = None;
+                        self.search.results.clear();
+                        self.search.results_title = None;
+                        if tab == FindTab::FindFiles {
+                            self.find_files.hits.clear();
+                            self.find_files.errors.clear();
+                            self.find_files.message = None;
+                        } else if matches!(tab, FindTab::Find | FindTab::Replace)
+                            && !self.search.query.is_empty()
+                        {
+                            // Incremental find: highlight all matches via
+                            // the match cache and jump to the next match
+                            // as the query is edited.
+                            self.find_step(true);
                         }
-                        ui.add_space(4.0);
-                        let regex_mode = self.search.mode == SearchMode::Regex;
-                        check_chip(
-                            ui,
-                            &palette,
-                            "匹配新行",
-                            "正则表达式中让 . 匹配换行符",
-                            &mut self.search.match_newline,
-                            regex_mode,
-                        );
-                    });
-
-                    // Action buttons; wraps when the dialog is narrow. Each
-                    // button returns keyboard focus to the field the user is
-                    // most likely to edit next.
-                    let mut refocus: Option<egui::Id> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    }
+                    if std::mem::take(&mut self.search.focus_query) {
+                        response.request_focus();
+                    }
+                    if let Some(entry) = history_menu(ui, &palette, &self.search.query_history) {
+                        self.search.query = entry;
+                        self.search.scope = None;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         match tab {
-                            FindTab::Find => {
-                                if flat_button(ui, &palette, "查找下一个", true, true).clicked()
-                                {
-                                    self.find_step(true);
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "计数", false, true).clicked() {
-                                    self.count_matches();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "在当前文件中查找", false, true)
-                                    .clicked()
-                                {
-                                    self.list_matches_in_current();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "查找所有打开文件", false, true)
-                                    .clicked()
-                                {
-                                    self.list_matches_in_open_files();
-                                    refocus = Some(query_id);
-                                }
-                            }
-                            FindTab::Replace => {
-                                if flat_button(ui, &palette, "替换", true, true).clicked() {
-                                    self.replace_step();
-                                    refocus = Some(replace_id);
-                                }
-                                if flat_button(ui, &palette, "全部替换", false, true).clicked()
-                                {
-                                    self.replace_all_matches();
-                                    refocus = Some(replace_id);
-                                }
-                                if flat_button(ui, &palette, "查找下一个", false, true).clicked()
-                                {
-                                    self.find_step(true);
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "计数", false, true).clicked() {
-                                    self.count_matches();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "在当前文件中查找", false, true)
-                                    .clicked()
-                                {
-                                    self.list_matches_in_current();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "查找所有打开文件", false, true)
-                                    .clicked()
-                                {
-                                    self.list_matches_in_open_files();
-                                    refocus = Some(query_id);
-                                }
-                            }
-                            FindTab::FindFiles => {
-                                if flat_button(ui, &palette, "在文件中查找", true, true).clicked()
-                                {
-                                    run_search = true;
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "在文件中替换", false, true).clicked()
-                                {
-                                    run_replace = true;
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "选择文件夹…", false, true).clicked()
-                                {
-                                    choose_folder = true;
-                                    refocus = Some(query_id);
-                                }
-                                let has_output = !self.find_files.hits.is_empty()
-                                    || self.find_files.message.is_some()
-                                    || !self.find_files.errors.is_empty();
-                                if flat_button(ui, &palette, "清除结果", false, has_output)
-                                    .clicked()
-                                {
-                                    self.find_files.hits.clear();
-                                    self.find_files.errors.clear();
-                                    self.find_files.message = None;
-                                    refocus = Some(query_id);
-                                }
-                            }
-                            FindTab::Mark => {
-                                if flat_button(ui, &palette, "标记全部", true, true).clicked() {
-                                    self.mark_all_matches();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "清除标记", false, true).clicked()
-                                {
-                                    self.clear_marks();
-                                    refocus = Some(query_id);
-                                }
-                                if flat_button(ui, &palette, "计数", false, true).clicked() {
-                                    self.count_matches();
-                                    refocus = Some(query_id);
-                                }
-                            }
+                            FindTab::Find | FindTab::Replace => self.find_step(true),
+                            FindTab::Mark => self.mark_all_matches(),
+                            FindTab::FindFiles => run_search = true,
+                        }
+                        response.request_focus();
+                    }
+                });
+
+                // Replacement row (replace tab and folder replace).
+                if matches!(tab, FindTab::Replace | FindTab::FindFiles) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        form_label(ui, "替换为：  ", &palette);
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.search.replacement)
+                                .id(replace_id)
+                                .desired_width(FIND_FIELD_WIDTH)
+                                .margin(egui::Margin::symmetric(5.0, 2.0))
+                                .hint_text("替换文本（$1 引用、\\n \\t 等）"),
+                        );
+                        if let Some(entry) =
+                            history_menu(ui, &palette, &self.search.replace_history)
+                        {
+                            self.search.replacement = entry;
+                        }
+                        if tab == FindTab::Replace
+                            && response.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter))
+                        {
+                            self.replace_step();
+                            response.request_focus();
                         }
                     });
-                    if let Some(id) = refocus {
-                        ui.memory_mut(|memory| memory.request_focus(id));
-                    }
+                }
 
-                    // Status message.
-                    let message = if tab == FindTab::FindFiles {
-                        self.find_files.message.clone()
-                    } else {
-                        self.search.message.clone()
-                    };
-                    if let Some(message) = message {
+                // Folder row.
+                if tab == FindTab::FindFiles {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        form_label(ui, "文件夹：  ", &palette);
+                        let folder = self
+                            .find_files
+                            .folder
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "尚未选择".to_owned());
+                        ui.add_sized(
+                            [FIND_FIELD_WIDTH + 22.0, 18.0],
+                            egui::Label::new(
+                                RichText::new(folder)
+                                    .size(STATUS_FONT_SIZE)
+                                    .color(palette.fg),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+
+                // Checkbox options.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    check_chip(
+                        ui,
+                        &palette,
+                        "反向查找",
+                        "查找下一个时向文档开头方向查找",
+                        &mut self.search.backward,
+                        true,
+                    );
+                    check_chip(
+                        ui,
+                        &palette,
+                        "全字匹配",
+                        "只匹配完整单词",
+                        &mut self.search.whole_word,
+                        true,
+                    );
+                    check_chip(
+                        ui,
+                        &palette,
+                        "匹配大小写",
+                        "区分大小写",
+                        &mut self.search.case_sensitive,
+                        true,
+                    );
+                    check_chip(
+                        ui,
+                        &palette,
+                        "循环查找",
+                        "到达末尾后从头继续",
+                        &mut self.search.wrap_around,
+                        true,
+                    );
+                    if check_chip(
+                        ui,
+                        &palette,
+                        "选取范围内",
+                        "只在当前选中的文本中查找/替换/计数",
+                        &mut self.search.in_selection,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.search.scope = if self.search.in_selection {
+                            self.active_selection_range()
+                        } else {
+                            None
+                        };
+                        if self.search.in_selection && self.search.scope.is_none() {
+                            self.search.message = Some("请先选中要在其中查找的文本".to_owned());
+                        } else {
+                            self.search.message = None;
+                        }
+                    }
+                });
+
+                // Search mode row.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    form_label(ui, "查找模式：", &palette);
+                    for mode in SearchMode::ALL {
+                        let selected = self.search.mode == mode;
+                        let tooltip = match mode {
+                            SearchMode::Normal => "普通：按字面文本查找",
+                            SearchMode::Extended => {
+                                "扩展：支持 \\n \\r \\t \\0 \\\\ \\xHH \\u{...} 转义"
+                            }
+                            SearchMode::Regex => "正则表达式：支持 $1 / ${name} 替换引用",
+                        };
+                        if radio_chip(ui, &palette, mode.label(), tooltip, selected).clicked()
+                            && !selected
+                        {
+                            self.search.mode = mode;
+                            self.search.scope = None;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let regex_mode = self.search.mode == SearchMode::Regex;
+                    check_chip(
+                        ui,
+                        &palette,
+                        "匹配新行",
+                        "正则表达式中让 . 匹配换行符",
+                        &mut self.search.match_newline,
+                        regex_mode,
+                    );
+                });
+
+                // Action buttons; wraps when the dialog is narrow. Each
+                // button returns keyboard focus to the field the user is
+                // most likely to edit next.
+                let mut refocus: Option<egui::Id> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    match tab {
+                        FindTab::Find => {
+                            if flat_button(ui, &palette, "查找下一个", true, true).clicked() {
+                                self.find_step(true);
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                self.count_matches();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "全选匹配", false, true).clicked() {
+                                self.select_all_matches();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "在当前文件中查找", false, true).clicked()
+                            {
+                                self.list_matches_in_current();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "查找所有打开文件", false, true).clicked()
+                            {
+                                self.list_matches_in_open_files();
+                                refocus = Some(query_id);
+                            }
+                        }
+                        FindTab::Replace => {
+                            if flat_button(ui, &palette, "替换", true, true).clicked() {
+                                self.replace_step();
+                                refocus = Some(replace_id);
+                            }
+                            if flat_button(ui, &palette, "全部替换", false, true).clicked() {
+                                self.replace_all_matches();
+                                refocus = Some(replace_id);
+                            }
+                            if flat_button(ui, &palette, "查找下一个", false, true).clicked() {
+                                self.find_step(true);
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                self.count_matches();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "全选匹配", false, true).clicked() {
+                                self.select_all_matches();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "在当前文件中查找", false, true).clicked()
+                            {
+                                self.list_matches_in_current();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "查找所有打开文件", false, true).clicked()
+                            {
+                                self.list_matches_in_open_files();
+                                refocus = Some(query_id);
+                            }
+                        }
+                        FindTab::FindFiles => {
+                            if flat_button(ui, &palette, "在文件中查找", true, true).clicked()
+                            {
+                                run_search = true;
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "在文件中替换", false, true).clicked()
+                            {
+                                run_replace = true;
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "选择文件夹…", false, true).clicked()
+                            {
+                                choose_folder = true;
+                                refocus = Some(query_id);
+                            }
+                            let has_output = !self.find_files.hits.is_empty()
+                                || self.find_files.message.is_some()
+                                || !self.find_files.errors.is_empty();
+                            if flat_button(ui, &palette, "清除结果", false, has_output).clicked()
+                            {
+                                self.find_files.hits.clear();
+                                self.find_files.errors.clear();
+                                self.find_files.message = None;
+                                refocus = Some(query_id);
+                            }
+                        }
+                        FindTab::Mark => {
+                            if flat_button(ui, &palette, "标记全部", true, true).clicked() {
+                                self.mark_all_matches();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "清除标记", false, true).clicked() {
+                                self.clear_marks();
+                                refocus = Some(query_id);
+                            }
+                            if flat_button(ui, &palette, "计数", false, true).clicked() {
+                                self.count_matches();
+                                refocus = Some(query_id);
+                            }
+                        }
+                    }
+                });
+                if let Some(id) = refocus {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                }
+
+                // Status message.
+                let message = if tab == FindTab::FindFiles {
+                    self.find_files.message.clone()
+                } else {
+                    self.search.message.clone()
+                };
+                if let Some(message) = message {
+                    ui.label(
+                        RichText::new(message)
+                            .size(STATUS_FONT_SIZE)
+                            .color(palette.tab_inactive_fg),
+                    );
+                }
+                if tab == FindTab::FindFiles && !self.find_files.errors.is_empty() {
+                    for error in &self.find_files.errors {
                         ui.label(
-                            RichText::new(message)
+                            RichText::new(error)
                                 .size(STATUS_FONT_SIZE)
-                                .color(palette.tab_inactive_fg),
+                                .color(palette.error),
                         );
                     }
-                    if tab == FindTab::FindFiles && !self.find_files.errors.is_empty() {
-                        for error in &self.find_files.errors {
-                            ui.label(
-                                RichText::new(error)
-                                    .size(STATUS_FONT_SIZE)
-                                    .color(palette.error),
-                            );
-                        }
-                    }
+                }
 
-                    // Result lists.
-                    if tab == FindTab::FindFiles {
-                        if !self.find_files.hits.is_empty() {
-                            egui::ScrollArea::vertical()
-                                .id_salt("ferrite_find_files_results")
-                                .max_height(FIND_RESULTS_HEIGHT)
-                                .min_scrolled_height(FIND_RESULTS_HEIGHT)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let file_font = FontId::proportional(STATUS_FONT_SIZE);
-                                    let mut last_path: Option<&Path> = None;
-                                    for (index, hit) in self.find_files.hits.iter().enumerate() {
-                                        if last_path != Some(hit.path.as_path()) {
-                                            last_path = Some(hit.path.as_path());
-                                            let header = hit
-                                                .path
-                                                .file_name()
-                                                .map(|name| name.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| hit.path.display().to_string());
-                                            ui.label(
-                                                RichText::new(format!("▾ {header}"))
-                                                    .font(file_font.clone())
-                                                    .strong()
-                                                    .color(palette.accent),
-                                            )
-                                            .on_hover_text(hit.path.display().to_string());
-                                        }
-                                        let label = format!(
-                                            "    第 {} 行，第 {} 列  {}",
-                                            hit.line.saturating_add(1),
-                                            hit.column.saturating_add(1),
-                                            hit.preview
-                                        );
-                                        let response = ui.selectable_label(
-                                            false,
-                                            RichText::new(label)
-                                                .size(STATUS_FONT_SIZE)
-                                                .color(palette.fg),
-                                        );
-                                        if response.clicked() {
-                                            open_file_hit = Some(index);
-                                        }
-                                    }
-                                });
-                        }
-                    } else if !self.search.results.is_empty() {
-                        ui.horizontal(|ui| {
-                            if let Some(title) = &self.search.results_title {
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(STATUS_FONT_SIZE)
-                                        .color(palette.accent),
-                                );
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if flat_button(ui, &palette, "清除结果", false, true).clicked()
-                                {
-                                    self.search.results.clear();
-                                    self.search.results_title = None;
-                                }
-                            });
-                        });
+                // Result lists.
+                if tab == FindTab::FindFiles {
+                    if !self.find_files.hits.is_empty() {
                         egui::ScrollArea::vertical()
-                            .id_salt("ferrite_search_results")
+                            .id_salt("ferrite_find_files_results")
                             .max_height(FIND_RESULTS_HEIGHT)
                             .min_scrolled_height(FIND_RESULTS_HEIGHT)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (index, hit) in self.search.results.iter().enumerate() {
-                                    let name = self
-                                        .tabs
-                                        .iter()
-                                        .find(|tab| tab.id == hit.tab_id)
-                                        .map(|tab| tab.display_name.clone())
-                                        .unwrap_or_default();
+                                let file_font = FontId::proportional(STATUS_FONT_SIZE);
+                                let mut last_path: Option<&Path> = None;
+                                for (index, hit) in self.find_files.hits.iter().enumerate() {
+                                    if last_path != Some(hit.path.as_path()) {
+                                        last_path = Some(hit.path.as_path());
+                                        let header = hit
+                                            .path
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| hit.path.display().to_string());
+                                        ui.label(
+                                            RichText::new(format!("▾ {header}"))
+                                                .font(file_font.clone())
+                                                .strong()
+                                                .color(palette.accent),
+                                        )
+                                        .on_hover_text(hit.path.display().to_string());
+                                    }
                                     let label = format!(
-                                        "{name}: 第 {} 行，第 {} 列  {}",
+                                        "    第 {} 行，第 {} 列  {}",
                                         hit.line.saturating_add(1),
                                         hit.column.saturating_add(1),
                                         hit.preview
@@ -1961,13 +2173,60 @@ impl FerriteApp {
                                             .color(palette.fg),
                                     );
                                     if response.clicked() {
-                                        open_hit = Some(index);
+                                        open_file_hit = Some(index);
                                     }
                                 }
                             });
                     }
-                });
+                } else if !self.search.results.is_empty() {
+                    ui.horizontal(|ui| {
+                        if let Some(title) = &self.search.results_title {
+                            ui.label(
+                                RichText::new(title)
+                                    .size(STATUS_FONT_SIZE)
+                                    .color(palette.accent),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if flat_button(ui, &palette, "清除结果", false, true).clicked() {
+                                self.search.results.clear();
+                                self.search.results_title = None;
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("ferrite_search_results")
+                        .max_height(FIND_RESULTS_HEIGHT)
+                        .min_scrolled_height(FIND_RESULTS_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (index, hit) in self.search.results.iter().enumerate() {
+                                let name = self
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.id == hit.tab_id)
+                                    .map(|tab| tab.display_name.clone())
+                                    .unwrap_or_default();
+                                let label = format!(
+                                    "{name}: 第 {} 行，第 {} 列  {}",
+                                    hit.line.saturating_add(1),
+                                    hit.column.saturating_add(1),
+                                    hit.preview
+                                );
+                                let response = ui.selectable_label(
+                                    false,
+                                    RichText::new(label)
+                                        .size(STATUS_FONT_SIZE)
+                                        .color(palette.fg),
+                                );
+                                if response.clicked() {
+                                    open_hit = Some(index);
+                                }
+                            }
+                        });
+                }
             });
+        });
         let dialog_hovered = area.response.contains_pointer();
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && !popup_was_open
@@ -1998,6 +2257,7 @@ impl FerriteApp {
             self.search.open = false;
             self.focus_editor = true;
         }
+        self.sync_search_preferences();
         // Dialog actions mutate the editor after the central view has already
         // been painted this frame; schedule one more frame so marks, matches
         // and selections show up immediately.
@@ -2266,6 +2526,19 @@ impl FerriteApp {
             Ok(Some(found)) => {
                 tab.column = None;
                 tab.reveal_caret = true;
+                // Inside "selection only" mode the scope is a byte range
+                // cached when the dialog opened. Keep its end in sync after the
+                // replacement changed the text length, otherwise later
+                // replacements drift into text outside the original selection
+                // (or stop short of it).
+                if let Some(scope) = self.search.scope.as_mut() {
+                    let new_end = tab.editor.selection().end();
+                    let delta = new_end as isize - found.end as isize;
+                    let adjusted = (scope.end as isize).saturating_add(delta);
+                    let new_len = tab.editor.document().len();
+                    scope.end = adjusted.max(0).min(new_len as isize) as usize;
+                    scope.start = scope.start.min(scope.end);
+                }
                 let line = tab.editor.document().line_of_offset(found.start);
                 format!("已替换第 {} 行的一处匹配", line.saturating_add(1))
             }
@@ -3108,6 +3381,7 @@ impl FerriteApp {
                         )
                     }
                 };
+                let is_local = matches!(&info.target, EntryTarget::Local(_));
                 let noun = if info.is_dir { "文件夹" } else { "文件" };
                 egui::Window::new("确认删除")
                     .collapsible(false)
@@ -3115,7 +3389,11 @@ impl FerriteApp {
                     .anchor(Align2::CENTER_TOP, vec2(0.0, 110.0))
                     .show(ctx, |ui| {
                         ui.set_min_width(380.0);
-                        ui.label(format!("确定要永久删除{noun}“{name}”吗？"));
+                        if is_local {
+                            ui.label(format!("确定要将{noun}“{name}”移到回收站吗？"));
+                        } else {
+                            ui.label(format!("确定要永久删除{noun}“{name}”吗？"));
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&location)
@@ -3126,13 +3404,25 @@ impl FerriteApp {
                         )
                         .on_hover_text(&location);
                         ui.add_space(4.0);
-                        if info.is_dir {
+                        if is_local {
+                            if info.is_dir {
+                                ui.colored_label(
+                                    palette.accent,
+                                    "本地文件夹会整体移到系统回收站，可从回收站恢复。",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    palette.accent,
+                                    "本地文件会移到系统回收站，可从回收站恢复。",
+                                );
+                            }
+                        } else if info.is_dir {
                             ui.colored_label(
                                 palette.accent,
-                                "文件夹及其中的所有内容将被递归删除，此操作不可撤销。",
+                                "远程文件夹及其中的所有内容将被递归删除，此操作不可撤销。",
                             );
                         } else {
-                            ui.colored_label(palette.accent, "此操作不可撤销。");
+                            ui.colored_label(palette.accent, "远程删除不可撤销。");
                         }
                         if info.open_tabs > 0 {
                             ui.label(format!("有 {} 个已打开的文件将同时关闭。", info.open_tabs));
@@ -3141,14 +3431,19 @@ impl FerriteApp {
                             ui.colored_label(
                                 palette.error,
                                 format!(
-                                    "其中 {} 个有未保存的更改，删除后这些更改将丢失。",
+                                    "其中 {} 个有未保存的更改，关闭后这些更改将丢失。",
                                     info.dirty_tabs
                                 ),
                             );
                         }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("删除").clicked() {
+                            let label = if is_local {
+                                "移到回收站"
+                            } else {
+                                "删除"
+                            };
+                            if ui.button(label).clicked() {
                                 choice = Some(true);
                             }
                             if ui.button("取消").clicked() {
@@ -3295,7 +3590,7 @@ impl FerriteApp {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.heading("Ferrite");
-                    ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("版本 {}", crate::app_version()));
                     ui.add_space(4.0);
                     ui.label("使用 Rust 与 egui/eframe 构建的现代文本编辑器。");
                     ui.separator();
@@ -3464,6 +3759,284 @@ impl FerriteApp {
             Some(ConfirmChoice::Discard) => self.confirm_discard(&ctx),
             Some(ConfirmChoice::Cancel) => self.confirm_cancel(),
             None => {}
+        }
+    }
+
+    /// Draws the prompt shown when an open local file changed on disk.
+    pub(crate) fn show_external_change_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.external_dialog.clone() else {
+            return;
+        };
+        let mut reload = false;
+        let mut keep = false;
+        let mut close = false;
+        let title = if dialog.deleted {
+            "文件已在外部删除"
+        } else {
+            "文件已在外部修改"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                if dialog.deleted {
+                    ui.label(format!(
+                        "“{}”已从磁盘上删除。保存当前标签页会重新创建该文件。",
+                        dialog.display_name
+                    ));
+                } else {
+                    ui.label(format!(
+                        "“{}”自上次打开或保存后已被其他程序修改。",
+                        dialog.display_name
+                    ));
+                }
+                if dialog.dirty {
+                    ui.label("当前标签页有未保存的更改，重新加载会丢弃这些更改。");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if dialog.deleted {
+                        if ui.button("保留当前内容").clicked() {
+                            keep = true;
+                        }
+                        if ui.button("关闭标签页").clicked() {
+                            close = true;
+                        }
+                    } else {
+                        let reload_label = if dialog.dirty {
+                            "放弃修改并重新加载"
+                        } else {
+                            "重新加载"
+                        };
+                        if ui.button(reload_label).clicked() {
+                            reload = true;
+                        }
+                        if ui.button("保留当前内容").clicked() {
+                            keep = true;
+                        }
+                    }
+                });
+            });
+        if reload {
+            self.external_dialog = None;
+            self.reload_tab_discarding_changes(dialog.tab_id);
+        } else if keep {
+            self.external_dialog = None;
+            self.status_message = format!("已保留当前内容：{}", dialog.path.display());
+        } else if close {
+            self.external_dialog = None;
+            if let Some(index) = self.tab_index(dialog.tab_id) {
+                self.request_close_tab_at(index);
+            }
+        }
+    }
+
+    /// Draws the prompt shown when saving would overwrite an external edit.
+    pub(crate) fn show_save_conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.save_conflict.clone() else {
+            return;
+        };
+        let mut overwrite = false;
+        let mut save_as = false;
+        let mut cancel = false;
+        let title = if dialog.readonly {
+            "保存只读文件"
+        } else {
+            "保存冲突：文件已在外部修改"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                if dialog.readonly {
+                    ui.label(format!("“{}”当前是只读文件。", dialog.display_name));
+                    ui.label("保存时会临时清除只读属性，保存完成后再恢复。");
+                } else {
+                    ui.label(format!(
+                        "“{}”自上次打开或保存后已被其他程序修改。",
+                        dialog.display_name
+                    ));
+                    ui.label("直接保存会用当前编辑器内容覆盖磁盘上的新内容。");
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(dialog.path.display().to_string())
+                            .size(11.5)
+                            .color(self.palette.tab_inactive_fg),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("仍然保存").clicked() {
+                        overwrite = true;
+                    }
+                    if ui.button("另存为…").clicked() {
+                        save_as = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if overwrite {
+            self.confirm_save_conflict_overwrite();
+        } else if save_as {
+            self.confirm_save_conflict_save_as();
+        } else if cancel {
+            self.save_conflict = None;
+            self.status_message = format!("已取消保存：{}", dialog.path.display());
+        }
+    }
+
+    /// Update dialog: check the release endpoint, download a verified
+    /// installer, then launch it silently and close Ferrite for replacement.
+    pub(crate) fn show_update_window(&mut self, ctx: &egui::Context) {
+        use crate::updater::UpdatePhase;
+
+        if !self.update.open {
+            return;
+        }
+        let mut open = true;
+        let mut check = false;
+        let mut download = false;
+        let mut install_path: Option<std::path::PathBuf> = None;
+        egui::Window::new("检查更新")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                ui.heading(format!("Ferrite {}", crate::app_version()));
+                ui.add_space(4.0);
+                match &self.update.phase {
+                    UpdatePhase::Idle => {
+                        ui.label("点击“检查更新”获取最新版本信息。");
+                    }
+                    UpdatePhase::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在检查更新…");
+                        });
+                    }
+                    UpdatePhase::UpToDate => {
+                        ui.label("当前已是最新版本。");
+                    }
+                    UpdatePhase::Available(manifest) => {
+                        ui.label(
+                            egui::RichText::new(format!("发现新版本 {}", manifest.version))
+                                .strong(),
+                        );
+                        if !manifest.build_time.is_empty() {
+                            ui.label(format!("发布时间：{}", manifest.build_time));
+                        }
+                        if !manifest.notes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label("更新说明：");
+                            for note in manifest.notes.lines().filter(|n| !n.trim().is_empty()) {
+                                ui.label(format!("• {note}"));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "安装包大小：{:.2} MB",
+                            manifest.installer_size as f64 / (1024.0 * 1024.0)
+                        ));
+                        if let Some(portable) = &manifest.portable_url {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("绿色版：");
+                                ui.hyperlink_to(portable, portable);
+                            });
+                        }
+                    }
+                    UpdatePhase::Downloading { downloaded, total } => {
+                        let fraction = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .text(format!(
+                                    "{:.2} / {:.2} MB",
+                                    *downloaded as f64 / (1024.0 * 1024.0),
+                                    *total as f64 / (1024.0 * 1024.0)
+                                ))
+                                .animate(true),
+                        );
+                        ui.label("正在下载更新安装包并校验 SHA-256…");
+                    }
+                    UpdatePhase::Ready { manifest, path } => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "新版本 {} 已下载并通过 SHA-256 校验",
+                                manifest.version
+                            ))
+                            .strong(),
+                        );
+                        ui.label(path.display().to_string());
+                        ui.add_space(4.0);
+                        ui.label("点击“安装并重启”将关闭 Ferrite，静默安装并重新打开。");
+                        if !manifest.notes.is_empty() {
+                            ui.add_space(4.0);
+                            for note in manifest.notes.lines().filter(|n| !n.trim().is_empty()) {
+                                ui.label(format!("• {note}"));
+                            }
+                        }
+                    }
+                    UpdatePhase::Error(err) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 80, 80),
+                            format!("更新失败：{err}"),
+                        );
+                    }
+                }
+                if let Some(notice) = &self.update.notice {
+                    ui.add_space(6.0);
+                    ui.label(notice);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let busy = matches!(
+                        self.update.phase,
+                        UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("检查更新"))
+                        .clicked()
+                    {
+                        check = true;
+                    }
+                    if matches!(self.update.phase, UpdatePhase::Available(_))
+                        && ui.button("下载并安装").clicked()
+                    {
+                        download = true;
+                    }
+                    if let UpdatePhase::Ready { path, .. } = &self.update.phase {
+                        if ui.button("安装并重启").clicked() {
+                            install_path = Some(path.clone());
+                        }
+                    }
+                    if ui.button("关闭").clicked() {
+                        check = false;
+                        download = false;
+                        install_path = None;
+                        self.update.open = false;
+                    }
+                });
+            });
+        self.update.open = open;
+        if check {
+            self.start_update_check();
+        }
+        if download {
+            self.start_update_download();
+        }
+        if let Some(path) = install_path {
+            self.install_downloaded_update(&path);
         }
     }
 }
@@ -3868,6 +4441,7 @@ fn menu_icon(id: &str) -> Icon {
         "file.open_folder" => Icon::Folder,
         "file.open_ssh" => Icon::Open,
         "file.reload" => Icon::Refresh,
+        "file.reopen_closed" => Icon::Refresh,
         "file.run" => Icon::Play,
         "file.save" | "file.save_as" => Icon::Save,
         "file.save_all" => Icon::SaveAll,
@@ -3896,9 +4470,21 @@ fn menu_icon(id: &str) -> Icon {
         "edit.unindent" => Icon::Unindent,
         "edit.upper_case" => Icon::UpperCase,
         "edit.lower_case" => Icon::LowerCase,
-        "edit.trim_trailing_whitespace" => Icon::Eraser,
-        "edit.sort_lines_asc" => Icon::SortAsc,
-        "edit.sort_lines_desc" => Icon::SortDesc,
+        "edit.invert_case" | "edit.proper_case" => Icon::UpperCase,
+        "edit.trim_trailing_whitespace" | "edit.trim_leading_whitespace" => Icon::Eraser,
+        "edit.sort_lines_asc" | "edit.sort_lines_ci_asc" => Icon::SortAsc,
+        "edit.sort_lines_desc" | "edit.sort_lines_ci_desc" => Icon::SortDesc,
+        "edit.join_lines" | "edit.remove_duplicate_lines" => Icon::DuplicateLine,
+        "edit.indent_to_spaces" | "edit.indent_to_tabs" => Icon::Indent,
+        "edit.select_next_occurrence" => Icon::ColumnMode,
+        "edit.match_bracket" => Icon::Comment,
+        "edit.clipboard_history" => Icon::Paste,
+        "search.select_all_matches" => Icon::SelectAll,
+        "view.split_toggle" => Icon::Sidebar,
+        "file.compare_with_disk" => Icon::Format,
+        "file.repair_associations" => Icon::Settings,
+        "file.default_apps_settings" => Icon::Folder,
+        "help.check_update" => Icon::Refresh,
         "edit.fold_toggle" => Icon::Fold,
         "edit.fold_all" => Icon::FoldAll,
         "edit.unfold_all" => Icon::UnfoldAll,

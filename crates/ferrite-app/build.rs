@@ -271,6 +271,13 @@ fn build_coff(section_data: &[u8], reloc_offsets: &[usize]) -> Vec<u8> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=FERRITE_BUILD_VERSION");
+    let build_version = env::var("FERRITE_BUILD_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned()));
+    println!("cargo:rustc-env=FERRITE_BUILD_VERSION={build_version}");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     println!("cargo:rerun-if-changed=../../assets/icon.ico");

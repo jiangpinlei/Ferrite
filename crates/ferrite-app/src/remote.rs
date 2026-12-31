@@ -1847,6 +1847,43 @@ impl SftpSession {
         }
     }
 
+    /// Moves `temp` over `target`, keeping the previous target intact when the
+    /// server refuses to overwrite an existing path on SFTP v3 rename.
+    fn replace_remote_file(&mut self, temp: &str, target: &str) -> Result<(), RemoteError> {
+        match self.rename_path(temp, target) {
+            Ok(()) => Ok(()),
+            Err(first_error) => {
+                let had_target = match self.lstat(target) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => {
+                        let _ = self.delete_path(temp);
+                        return Err(first_error);
+                    }
+                };
+                if !had_target {
+                    let _ = self.delete_path(temp);
+                    return Err(first_error);
+                }
+                let backup = remote_upload_temp_path(target, "backup");
+                self.rename_path(target, &backup).inspect_err(|_| {
+                    let _ = self.delete_path(temp);
+                })?;
+                match self.rename_path(temp, target) {
+                    Ok(()) => {
+                        let _ = self.delete_path(&backup);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = self.rename_path(&backup, target);
+                        let _ = self.delete_path(temp);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
     fn delete_path(&mut self, path: &str) -> Result<(), RemoteError> {
         let Some(attrs) = self.lstat(path)? else {
             return Err(RemoteError::Failed {
@@ -2058,10 +2095,21 @@ impl SftpSession {
                 let _ = fs::remove_file(&part);
                 return Err(err);
             }
-            let _ = fs::remove_file(local);
-            fs::rename(&part, local).map_err(RemoteError::Io)
+            replace_local_file(&part, local)
         }
     }
+}
+
+/// Atomically moves a completed temporary download over `local`.
+///
+/// The temporary file is removed if the rename fails, and an existing
+/// destination is left untouched rather than deleted first.
+fn replace_local_file(part: &Path, local: &Path) -> Result<(), RemoteError> {
+    if let Err(err) = fs::rename(part, local) {
+        let _ = fs::remove_file(part);
+        return Err(RemoteError::Io(err));
+    }
+    Ok(())
 }
 
 /// Runs one queued remote file-management operation on the pooled session.
@@ -2103,6 +2151,18 @@ fn execute_remote_op(
                 return Err(RemoteError::Failed {
                     status: None,
                     detail: "目标位置已存在同名文件或文件夹".to_owned(),
+                });
+            }
+            let Some(source_attrs) = session.lstat(from)? else {
+                return Err(RemoteError::Failed {
+                    status: None,
+                    detail: format!("远程路径不存在：{from}"),
+                });
+            };
+            if source_attrs.is_dir() && to != from && remote_is_within(to, from) {
+                return Err(RemoteError::Failed {
+                    status: None,
+                    detail: "不能把远程文件夹复制到它自身内部".to_owned(),
                 });
             }
             session.copy_path(from, to)
@@ -2157,8 +2217,7 @@ fn execute_remote_op(
                     let _ = fs::remove_file(&part);
                     return Err(err);
                 }
-                let _ = fs::remove_file(local);
-                fs::rename(&part, local).map_err(RemoteError::Io)
+                replace_local_file(&part, local)
             }
         }),
     }
@@ -2376,8 +2435,7 @@ pub(crate) fn fetch_remote(
         return Err(err);
     }
     if part.is_file() {
-        let _ = fs::remove_file(cache);
-        fs::rename(&part, cache).map_err(RemoteError::Io)?;
+        replace_local_file(&part, cache)?;
         Ok(())
     } else {
         let _ = fs::remove_file(&part);
@@ -2401,8 +2459,31 @@ pub(crate) fn upload_remote(
         )));
     }
     with_session(target, password, |session| {
-        session.upload_file(&target.path, cache)
+        // Upload beside the destination under a temporary name first so an
+        // interrupted transfer never truncates the existing remote file.
+        let temp = remote_upload_temp_path(&target.path, "upload");
+        if let Err(err) = session.upload_file(&temp, cache) {
+            if !session.broken {
+                let _ = session.delete_path(&temp);
+            }
+            return Err(err);
+        }
+        session.replace_remote_file(&temp, &target.path)
     })
+}
+
+/// Sibling temporary path used for atomic remote uploads and backups.
+fn remote_upload_temp_path(target: &str, tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let name = format!(
+        ".{}.ferrite-{tag}-{}-{nanos}.tmp",
+        remote_name(target),
+        std::process::id()
+    );
+    join_remote_path(&remote_parent(target), &name)
 }
 
 #[cfg(test)]

@@ -100,10 +100,11 @@ impl FerriteApp {
         };
         if clipboard.cut {
             let dst = dir.join(&name);
-            if dst == src {
+            if file_ops::same_path(&src, &dst) {
                 self.status_message = "源路径与目标路径相同".to_owned();
                 return;
             }
+            self.release_local_mappings_under(&src);
             match file_ops::move_entry(&src, &dst) {
                 Ok(()) => {
                     self.explorer_clipboard = None;
@@ -137,9 +138,10 @@ impl FerriteApp {
             return;
         };
         let dst = dir.join(name);
+        self.release_local_mappings_under(&path);
         match file_ops::move_entry(&path, &dst) {
             Ok(()) => {
-                if matches!(&self.explorer_clipboard, Some(clip) if matches!(&clip.source, ClipboardSource::Local(src) if src == &path))
+                if matches!(&self.explorer_clipboard, Some(clip) if matches!(&clip.source, ClipboardSource::Local(src) if file_ops::same_path(src, &path)))
                 {
                     self.explorer_clipboard = None;
                 }
@@ -233,6 +235,7 @@ impl FerriteApp {
                 Ok(())
             }
             EntryDialogKind::Rename => {
+                self.release_local_mappings_under(path);
                 let dest = file_ops::rename_entry(path, input)?;
                 if dest == path {
                     return Ok(());
@@ -266,6 +269,7 @@ impl FerriteApp {
                     .ok_or_else(|| "无法识别源文件名".to_owned())?;
                 let dst = dest_dir.join(name);
                 if kind == EntryDialogKind::MoveTo {
+                    self.release_local_mappings_under(path);
                     file_ops::move_entry(path, &dst)?;
                     self.after_local_move(path, &dst);
                     self.status_message = format!("已移动：{} → {}", path.display(), dst.display());
@@ -283,6 +287,25 @@ impl FerriteApp {
     fn report_local_error(&mut self, title: &str, message: &str) {
         self.status_message = format!("{title}：{message}");
         self.show_error_dialog(title, message);
+    }
+
+    /// Releases Windows file mappings held by local tabs under `path` so a
+    /// rename, move or delete of the backing file can succeed while the tabs
+    /// stay open.
+    fn release_local_mappings_under(&mut self, path: &Path) {
+        for tab in &mut self.tabs {
+            if tab.remote.is_some() {
+                continue;
+            }
+            let is_under = tab
+                .editor
+                .document()
+                .path()
+                .is_some_and(|tab_path| file_ops::is_within(tab_path, path));
+            if is_under {
+                tab.editor.document_mut().release_file_mapping();
+            }
+        }
     }
 
     fn local_tab_indices_under(&self, path: &Path) -> Vec<usize> {
@@ -324,7 +347,7 @@ impl FerriteApp {
 
     /// Deletes a local path from disk and closes any tabs that referenced it.
     pub(crate) fn perform_delete_local(&mut self, path: &Path) {
-        let result = match file_ops::delete_entry(path) {
+        let result = match file_ops::trash_entry(path) {
             Ok(()) => Ok(()),
             Err(first_error) => {
                 let indices = self.local_tab_indices_under(path);
@@ -332,12 +355,41 @@ impl FerriteApp {
                     Err(first_error)
                 } else {
                     // On Windows memory-mapped documents keep the file locked.
-                    // Close them and retry once so a plain permission error
-                    // does not unnecessarily close the user's tabs first.
-                    for index in indices.into_iter().rev() {
-                        self.remove_tab_at(index);
+                    // Release mappings first so tabs can stay open; if another
+                    // handle still blocks deletion, close clean tabs and retry.
+                    // Dirty tabs are only closed after success so a failed
+                    // retry never throws away unsaved content.
+                    self.release_local_mappings_under(path);
+                    let retry = file_ops::trash_entry(path);
+                    if retry.is_ok() {
+                        Ok(())
+                    } else {
+                        let clean: Vec<usize> = indices
+                            .iter()
+                            .copied()
+                            .filter(|&index| {
+                                self.tabs
+                                    .get(index)
+                                    .is_some_and(|tab| !tab.editor.is_dirty())
+                            })
+                            .collect();
+                        for index in clean.into_iter().rev() {
+                            self.remove_tab_at(index);
+                        }
+                        match file_ops::trash_entry(path) {
+                            Ok(()) => Ok(()),
+                            Err(second_error) => {
+                                let (_, dirty_left) = self.local_tabs_under(path);
+                                if dirty_left > 0 {
+                                    Err(format!(
+                                        "{first_error}；仍有 {dirty_left} 个未保存标签页占用该文件，请先保存或关闭后重试"
+                                    ))
+                                } else {
+                                    Err(second_error)
+                                }
+                            }
+                        }
                     }
-                    file_ops::delete_entry(path).map_err(|_| first_error)
                 }
             }
         };
@@ -395,7 +447,8 @@ impl FerriteApp {
             let Some(tab_path) = tab.editor.document().path() else {
                 continue;
             };
-            if tab_path == old || (is_dir && tab_path.starts_with(old)) {
+            if file_ops::same_path(tab_path, old) || (is_dir && file_ops::is_within(tab_path, old))
+            {
                 updates.push((index, replace_local_prefix(tab_path, old, new)));
             }
         }
@@ -406,6 +459,8 @@ impl FerriteApp {
             let language_id = self.detect_language(&updated);
             let tab = &mut self.tabs[index];
             tab.editor.document_mut().set_path(updated.clone());
+            tab.disk_stamp = crate::tabs::FileStamp::read(&updated);
+            tab.disk_missing = false;
             if let Some(name) = updated.file_name() {
                 tab.display_name = name.to_string_lossy().into_owned();
             }
@@ -557,9 +612,22 @@ fn file_name_string(path: &Path) -> String {
 }
 
 fn replace_local_prefix(path: &Path, old: &Path, new: &Path) -> PathBuf {
-    match path.strip_prefix(old) {
-        Ok(rest) if rest.as_os_str().is_empty() => new.to_path_buf(),
-        Ok(rest) => new.join(rest),
-        Err(_) => path.to_path_buf(),
+    if file_ops::same_path(path, old) {
+        return new.to_path_buf();
     }
+    if let Ok(rest) = path.strip_prefix(old) {
+        return new.join(rest);
+    }
+    // Case or separator spelling differed (common on Windows); strip the same
+    // number of lexical components so the moved tab still retargets.
+    let old_components = old.components().count();
+    let components: Vec<_> = path.components().collect();
+    if components.len() > old_components && file_ops::is_within(path, old) {
+        let mut rebuilt = new.to_path_buf();
+        for component in &components[old_components..] {
+            rebuilt.push(component.as_os_str());
+        }
+        return rebuilt;
+    }
+    path.to_path_buf()
 }

@@ -59,11 +59,39 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         action: FerriteApp::cmd_reload,
     },
     BuiltinCommand {
+        id: "file.reopen_closed",
+        title: "重新打开关闭的标签页",
+        category: "文件",
+        shortcut: Some("Ctrl+Shift+T"),
+        action: FerriteApp::cmd_reopen_closed,
+    },
+    BuiltinCommand {
         id: "file.run",
         title: "运行当前文件",
         category: "文件",
         shortcut: Some("F5"),
         action: FerriteApp::cmd_run,
+    },
+    BuiltinCommand {
+        id: "file.compare_with_disk",
+        title: "与磁盘版本对比",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_compare_with_disk,
+    },
+    BuiltinCommand {
+        id: "file.repair_associations",
+        title: "修复文件关联",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_repair_associations,
+    },
+    BuiltinCommand {
+        id: "file.default_apps_settings",
+        title: "打开默认应用设置",
+        category: "文件",
+        shortcut: None,
+        action: FerriteApp::cmd_default_apps_settings,
     },
     BuiltinCommand {
         id: "file.save",
@@ -305,6 +333,69 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         action: FerriteApp::cmd_sort_lines_desc,
     },
     BuiltinCommand {
+        id: "edit.sort_lines_ci_asc",
+        title: "忽略大小写升序排序行",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_sort_lines_ci_asc,
+    },
+    BuiltinCommand {
+        id: "edit.sort_lines_ci_desc",
+        title: "忽略大小写降序排序行",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_sort_lines_ci_desc,
+    },
+    BuiltinCommand {
+        id: "edit.join_lines",
+        title: "合并所选行",
+        category: "编辑",
+        shortcut: Some("Ctrl+J"),
+        action: FerriteApp::cmd_join_lines,
+    },
+    BuiltinCommand {
+        id: "edit.remove_duplicate_lines",
+        title: "删除重复行",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_remove_duplicate_lines,
+    },
+    BuiltinCommand {
+        id: "edit.trim_leading_whitespace",
+        title: "清理行首空白",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_trim_leading_whitespace,
+    },
+    BuiltinCommand {
+        id: "edit.indent_to_spaces",
+        title: "缩进转换为空格",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_indent_to_spaces,
+    },
+    BuiltinCommand {
+        id: "edit.indent_to_tabs",
+        title: "缩进转换为制表符",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_indent_to_tabs,
+    },
+    BuiltinCommand {
+        id: "edit.invert_case",
+        title: "反转所选文本大小写",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_invert_case,
+    },
+    BuiltinCommand {
+        id: "edit.proper_case",
+        title: "所选文本转换为词首大写",
+        category: "编辑",
+        shortcut: None,
+        action: FerriteApp::cmd_proper_case,
+    },
+    BuiltinCommand {
         id: "edit.fold_toggle",
         title: "折叠/展开当前块",
         category: "编辑",
@@ -367,6 +458,27 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         shortcut: Some("Ctrl+Shift+P"),
         action: FerriteApp::cmd_palette,
     },
+    BuiltinCommand {
+        id: "edit.select_next_occurrence",
+        title: "选中下一处相同文本",
+        category: "编辑",
+        shortcut: Some("Ctrl+Shift+D"),
+        action: FerriteApp::cmd_select_next_occurrence,
+    },
+    BuiltinCommand {
+        id: "edit.match_bracket",
+        title: "跳转到匹配括号",
+        category: "编辑",
+        shortcut: Some("Ctrl+B"),
+        action: FerriteApp::cmd_match_bracket,
+    },
+    BuiltinCommand {
+        id: "edit.clipboard_history",
+        title: "剪贴板历史…",
+        category: "编辑",
+        shortcut: Some("Ctrl+Shift+V"),
+        action: FerriteApp::cmd_clipboard_history,
+    },
     // -------------------------------------------------------------- Search
     BuiltinCommand {
         id: "search.find_next",
@@ -402,6 +514,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         category: "搜索",
         shortcut: None,
         action: FerriteApp::cmd_mark_all_matches,
+    },
+    BuiltinCommand {
+        id: "search.select_all_matches",
+        title: "全选所有匹配项",
+        category: "搜索",
+        shortcut: None,
+        action: FerriteApp::cmd_select_all_matches,
     },
     BuiltinCommand {
         id: "search.clear_marks",
@@ -501,6 +620,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         category: "视图",
         shortcut: None,
         action: FerriteApp::cmd_toggle_workspace,
+    },
+    BuiltinCommand {
+        id: "view.split_toggle",
+        title: "切换拆分视图",
+        category: "视图",
+        shortcut: None,
+        action: FerriteApp::cmd_split_toggle,
     },
     BuiltinCommand {
         id: "view.zoom_in",
@@ -668,6 +794,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         shortcut: None,
         action: FerriteApp::cmd_about,
     },
+    BuiltinCommand {
+        id: "help.check_update",
+        title: "检查更新…",
+        category: "帮助",
+        shortcut: None,
+        action: FerriteApp::cmd_check_update,
+    },
 ];
 
 /// Looks up a built-in command by id.
@@ -720,6 +853,10 @@ impl FerriteApp {
 
     pub(crate) fn cmd_reload(&mut self) {
         self.reload_active();
+    }
+
+    pub(crate) fn cmd_reopen_closed(&mut self) {
+        self.reopen_closed_tab();
     }
 
     pub(crate) fn cmd_run(&mut self) {
@@ -945,6 +1082,82 @@ impl FerriteApp {
         self.transform_case(false);
     }
 
+    pub(crate) fn cmd_select_next_occurrence(&mut self) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => {
+                tab.column = None;
+                Some(tab.editor.select_next_occurrence())
+            }
+            None => None,
+        };
+        match outcome {
+            Some(Ok(true)) => {
+                let count = self
+                    .active_tab()
+                    .map_or(0, |tab| tab.editor.selections().len());
+                self.status_message = format!("多光标：已选中 {count} 处相同文本（Esc 取消）");
+                self.focus_editor = true;
+            }
+            Some(Ok(false)) => {
+                self.status_message = "没有更多可匹配的内容，或光标不在单词上".to_owned();
+            }
+            Some(Err(err)) => {
+                self.status_message = format!("选中下一处失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    pub(crate) fn cmd_match_bracket(&mut self) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(tab.editor.jump_to_matching_bracket()),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(true)) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.reveal_caret = true;
+                }
+                self.status_message = "已跳转到匹配括号".to_owned();
+            }
+            Some(Ok(false)) => {
+                self.status_message = "光标旁没有匹配的括号".to_owned();
+            }
+            Some(Err(err)) => {
+                self.status_message = format!("跳转括号失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    pub(crate) fn cmd_clipboard_history(&mut self) {
+        self.show_clipboard_history = true;
+    }
+
+    pub(crate) fn cmd_select_all_matches(&mut self) {
+        self.select_all_matches();
+    }
+
+    pub(crate) fn cmd_split_toggle(&mut self) {
+        self.toggle_split_view();
+    }
+
+    pub(crate) fn cmd_compare_with_disk(&mut self) {
+        self.compare_with_disk();
+    }
+
+    pub(crate) fn cmd_repair_associations(&mut self) {
+        self.repair_file_associations();
+    }
+
+    pub(crate) fn cmd_default_apps_settings(&mut self) {
+        self.open_default_apps_settings();
+    }
+
+    pub(crate) fn cmd_check_update(&mut self) {
+        self.open_update_dialog();
+    }
+
     pub(crate) fn cmd_trim_trailing_whitespace(&mut self) {
         let outcome = match self.tabs.get_mut(self.active) {
             Some(tab) => Some(tab.editor.trim_trailing_whitespace()),
@@ -977,6 +1190,123 @@ impl FerriteApp {
 
     pub(crate) fn cmd_sort_lines_desc(&mut self) {
         self.sort_lines(true);
+    }
+
+    fn sort_lines_case_insensitive(&mut self, descending: bool) {
+        self.with_editor(
+            if descending {
+                "忽略大小写降序排序"
+            } else {
+                "忽略大小写升序排序"
+            },
+            move |editor| editor.sort_lines_case_insensitive(descending),
+        );
+    }
+
+    pub(crate) fn cmd_sort_lines_ci_asc(&mut self) {
+        self.sort_lines_case_insensitive(false);
+    }
+
+    pub(crate) fn cmd_sort_lines_ci_desc(&mut self) {
+        self.sort_lines_case_insensitive(true);
+    }
+
+    pub(crate) fn cmd_join_lines(&mut self) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(tab.editor.join_lines()),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(true)) => self.status_message = "已合并行".to_owned(),
+            Some(Ok(false)) => self.status_message = "没有可合并的行".to_owned(),
+            Some(Err(err)) => {
+                self.status_message = format!("合并行失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    pub(crate) fn cmd_remove_duplicate_lines(&mut self) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(tab.editor.remove_duplicate_lines()),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(0)) => self.status_message = "没有重复行".to_owned(),
+            Some(Ok(count)) => self.status_message = format!("已删除 {count} 行重复行"),
+            Some(Err(err)) => {
+                self.status_message = format!("删除重复行失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    pub(crate) fn cmd_trim_leading_whitespace(&mut self) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(tab.editor.trim_leading_whitespace()),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(0)) => self.status_message = "没有需要清理的行首空白".to_owned(),
+            Some(Ok(count)) => self.status_message = format!("已清理 {count} 行的行首空白"),
+            Some(Err(err)) => {
+                self.status_message = format!("清理行首空白失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    fn convert_indentation(&mut self, use_tabs: bool) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(tab.editor.convert_indentation(use_tabs)),
+            None => None,
+        };
+        let label = if use_tabs { "制表符" } else { "空格" };
+        match outcome {
+            Some(Ok(0)) => self.status_message = format!("缩进已经是{label}"),
+            Some(Ok(count)) => {
+                self.status_message = format!("已将 {count} 行的缩进转换为{label}");
+            }
+            Some(Err(err)) => {
+                self.status_message = format!("转换缩进失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
+    }
+
+    pub(crate) fn cmd_indent_to_spaces(&mut self) {
+        self.convert_indentation(false);
+    }
+
+    pub(crate) fn cmd_indent_to_tabs(&mut self) {
+        self.convert_indentation(true);
+    }
+
+    pub(crate) fn cmd_invert_case(&mut self) {
+        self.transform_selection_extra("反转大小写", ferrite_core::Editor::invert_selection_case);
+    }
+
+    pub(crate) fn cmd_proper_case(&mut self) {
+        self.transform_selection_extra("转换词首大写", ferrite_core::Editor::proper_selection_case);
+    }
+
+    fn transform_selection_extra(
+        &mut self,
+        label: &str,
+        action: fn(&mut ferrite_core::Editor) -> ferrite_core::Result<bool>,
+    ) {
+        let outcome = match self.tabs.get_mut(self.active) {
+            Some(tab) => Some(action(&mut tab.editor)),
+            None => None,
+        };
+        match outcome {
+            Some(Ok(true)) => self.status_message = format!("已{label}"),
+            Some(Ok(false)) => self.status_message = "请先选择要转换的文本".to_owned(),
+            Some(Err(err)) => {
+                self.status_message = format!("{label}失败：{}（{}）", err, err.code());
+            }
+            None => self.status_message = "没有打开的文档".to_owned(),
+        }
     }
 
     pub(crate) fn cmd_fold_toggle(&mut self) {
@@ -1053,6 +1383,12 @@ impl FerriteApp {
             self.status_message = "没有打开的文档".to_owned();
             return;
         };
+        if tab.editor.selection().is_empty()
+            && tab.editor.document().len() as u64 > self.config.large_file_threshold_bytes
+        {
+            self.status_message = format!("大文件模式下不支持整篇{label}；请选中部分内容后再试");
+            return;
+        }
         let language_id = tab.language_id.clone();
         let file_name = tab
             .editor

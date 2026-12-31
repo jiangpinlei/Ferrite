@@ -96,7 +96,14 @@ impl FoldingState {
             .map(Language::fold_style)
             .unwrap_or(FoldStyle::None);
         if style != FoldStyle::None && (document.len() as u64) <= max_bytes {
-            if let Ok(text) = document.text() {
+            // Pristine mapped files expose their bytes directly, so folding
+            // never needs a whole-document String copy. Paged large files are
+            // skipped by the byte limit above.
+            if let Some(bytes) = document.contiguous_bytes() {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    self.regions = compute_regions(text, style, language);
+                }
+            } else if let Ok(text) = document.text() {
                 self.regions = compute_regions(&text, style, language);
             }
         }

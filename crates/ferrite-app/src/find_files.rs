@@ -91,7 +91,8 @@ fn walk_text_files(
                 continue;
             }
         };
-        let mut children: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
         for entry in read {
             let Ok(entry) = entry else {
                 continue;
@@ -106,19 +107,15 @@ fn walk_text_files(
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| SKIP_DIRS.contains(&name));
                 if !skip {
-                    children.push(path);
+                    dirs.push(path);
                 }
             } else if file_type.is_file() {
-                children.push(path);
+                files.push(path);
             }
         }
-        children.sort();
-        // Push directories in reverse so they are visited in sorted order.
-        for path in children.into_iter().rev() {
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
+        files.sort();
+        dirs.sort();
+        for path in files {
             let Ok(metadata) = fs::metadata(&path) else {
                 continue;
             };
@@ -136,6 +133,10 @@ fn walk_text_files(
             if !visit(&path, &bytes, errors) {
                 return;
             }
+        }
+        // Push directories in reverse so they are visited in sorted order.
+        for dir in dirs.into_iter().rev() {
+            stack.push(dir);
         }
     }
 }
@@ -224,6 +225,10 @@ pub(crate) fn search_folder(
 
 /// Replaces every match in every text file under `root`, writing each changed
 /// file back atomically while preserving its detected encoding.
+///
+/// The tree is scanned completely (within the hit cap) before any file is
+/// touched, so exceeding `max_hits` aborts without leaving a half-applied
+/// replacement behind.
 pub(crate) fn replace_folder(
     root: &Path,
     query: &str,
@@ -238,9 +243,8 @@ pub(crate) fn replace_folder(
         return report;
     }
     let max_hits = max_hits.max(1);
-    let mut replaced_hits = 0usize;
-    let mut replaced_files = 0usize;
-    let mut replaced_paths: Vec<PathBuf> = Vec::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut total_hits = 0usize;
     let mut files_scanned = 0usize;
     let mut truncated = false;
     walk_text_files(
@@ -258,9 +262,8 @@ pub(crate) fn replace_folder(
                     return true;
                 }
             };
-            let mut editor = Editor::from_document(document);
-            let len = editor.document().len();
-            let count = match count_matches_in(editor.document(), query, options, 0..len) {
+            let len = document.len();
+            let count = match count_matches_in(&document, query, options, 0..len) {
                 Ok(count) => count,
                 Err(err) => {
                     push_error(
@@ -273,36 +276,70 @@ pub(crate) fn replace_folder(
             if count == 0 {
                 return true;
             }
-            if replaced_hits.saturating_add(count) > max_hits {
+            if total_hits.saturating_add(count) > max_hits {
                 truncated = true;
                 return false;
             }
-            match replace_all(&mut editor, query, replacement, options) {
-                Ok(found) if found.replaced > 0 => match editor.save_as(path) {
-                    Ok(()) => {
-                        replaced_hits = replaced_hits.saturating_add(found.replaced);
-                        replaced_files = replaced_files.saturating_add(1);
-                        replaced_paths.push(path.to_path_buf());
-                    }
-                    Err(err) => push_error(
-                        errors,
-                        format!("写入 {} 失败：{}", path.display(), err.code()),
-                    ),
-                },
-                Ok(_) => {}
-                Err(err) => push_error(
-                    errors,
-                    format!("替换 {} 失败：{}", path.display(), err.code()),
-                ),
-            }
+            total_hits = total_hits.saturating_add(count);
+            targets.push(path.to_path_buf());
             true
         },
     );
+    report.files_scanned = files_scanned;
+    report.truncated = truncated;
+    if truncated {
+        // Nothing has been written yet; report the same tree-wide scan count
+        // as an aborted replace.
+        report.elapsed_ms = started.elapsed().as_millis();
+        return report;
+    }
+
+    let mut replaced_hits = 0usize;
+    let mut replaced_files = 0usize;
+    let mut replaced_paths: Vec<PathBuf> = Vec::new();
+    for path in targets {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                push_error(
+                    &mut report.errors,
+                    format!("无法读取 {}：{err}", path.display()),
+                );
+                continue;
+            }
+        };
+        let mut editor = match Document::from_bytes(&bytes).map(Editor::from_document) {
+            Ok(editor) => editor,
+            Err(err) => {
+                push_error(
+                    &mut report.errors,
+                    format!("无法解码 {}：{}", path.display(), err.code()),
+                );
+                continue;
+            }
+        };
+        match replace_all(&mut editor, query, replacement, options) {
+            Ok(found) if found.replaced > 0 => match editor.save_as(&path) {
+                Ok(()) => {
+                    replaced_hits = replaced_hits.saturating_add(found.replaced);
+                    replaced_files = replaced_files.saturating_add(1);
+                    replaced_paths.push(path);
+                }
+                Err(err) => push_error(
+                    &mut report.errors,
+                    format!("写入 {} 失败：{}", path.display(), err.code()),
+                ),
+            },
+            Ok(_) => {}
+            Err(err) => push_error(
+                &mut report.errors,
+                format!("替换 {} 失败：{}", path.display(), err.code()),
+            ),
+        }
+    }
     report.replaced_hits = replaced_hits;
     report.replaced_files = replaced_files;
     report.replaced_paths = replaced_paths;
-    report.files_scanned = files_scanned;
-    report.truncated = truncated;
     report.elapsed_ms = started.elapsed().as_millis();
     report
 }
@@ -317,14 +354,18 @@ fn push_error(errors: &mut Vec<String>, message: String) {
 pub(crate) fn make_preview(line: &str, column: usize) -> String {
     const MAX_CHARS: usize = 120;
     let trimmed = line.trim();
-    let leading = line.len() - line.trim_start().len();
+    let leading_chars = line.chars().take_while(|ch| ch.is_whitespace()).count();
     let char_count = trimmed.chars().count();
     if char_count <= MAX_CHARS {
         return trimmed.to_owned();
     }
+    let mut column = column.min(line.len());
+    while column > 0 && !line.is_char_boundary(column) {
+        column -= 1;
+    }
     let anchor_chars = line
-        .get(..column.min(line.len()))
-        .map(|prefix| prefix.chars().count().saturating_sub(leading))
+        .get(..column)
+        .map(|prefix| prefix.chars().count().saturating_sub(leading_chars))
         .unwrap_or(0);
     let start_char = anchor_chars.saturating_sub(MAX_CHARS / 3);
     let start_char = start_char.min(char_count.saturating_sub(MAX_CHARS));
@@ -510,6 +551,20 @@ mod tests {
         let limited = replace_folder(&root, "x", "z", &options, 2);
         assert_eq!(limited.replaced_hits, 0);
         assert!(limited.truncated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_folder_cap_across_files_leaves_every_file_untouched() {
+        let root = temp_tree("replace-atomic");
+        fs::write(root.join("a.txt"), "x\n").expect("write");
+        fs::write(root.join("b.txt"), "x\n").expect("write");
+        let report = replace_folder(&root, "x", "z", &SearchOptions::default(), 1);
+        assert_eq!(report.replaced_hits, 0);
+        assert_eq!(report.replaced_files, 0);
+        assert!(report.truncated);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).expect("a"), "x\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).expect("b"), "x\n");
         let _ = fs::remove_dir_all(&root);
     }
 

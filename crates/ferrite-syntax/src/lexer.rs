@@ -258,7 +258,8 @@ fn lex_generic_from(
             .iter()
             .any(|delimiter| delimiter.starts_with(ch));
         if is_delimiter {
-            let end_opt = if ch == '\'' {
+            let char_literals = uses_char_literals(language);
+            let end_opt = if ch == '\'' && char_literals {
                 scan_char_literal(line, pos)
             } else {
                 scan_string(line, pos, ch)
@@ -268,16 +269,23 @@ fn lex_generic_from(
                 pos = end;
                 continue;
             }
-            if ch == '\'' {
-                // An unmatched single quote is almost always a Rust lifetime
-                // or an operator, not the start of a string.
-                push_token(spans, TokenKind::Punctuation, pos, pos + ch.len_utf8());
-                pos += ch.len_utf8();
-            } else {
+            if ch == '\'' && char_literals {
+                // In char-literal languages an unmatched single quote is
+                // usually a Rust lifetime or an operator, not a string start.
+                // Other languages (Python, JS, SQL, ...) use `'...'` for
+                // ordinary strings and highlight the rest of the line below.
+                if language.id() == "rust" {
+                    push_token(spans, TokenKind::Punctuation, pos, pos + ch.len_utf8());
+                    pos += ch.len_utf8();
+                    continue;
+                }
+            }
+            if ch == '\'' && !char_literals {
                 push_token(spans, TokenKind::String, pos, len);
                 return;
             }
-            continue;
+            push_token(spans, TokenKind::String, pos, len);
+            return;
         }
 
         // Numbers (including a unary sign in value positions, as in JSON).
@@ -411,6 +419,15 @@ fn sign_allowed_before(line: &str, pos: usize) -> bool {
                 | '?'
         ),
     }
+}
+
+/// Returns `true` for languages where a single-quoted token is a character
+/// literal rather than an ordinary string (Python, JS, SQL, ...).
+fn uses_char_literals(language: &Language) -> bool {
+    matches!(
+        language.id(),
+        "rust" | "c" | "cpp" | "csharp" | "java" | "go" | "kotlin" | "swift"
+    )
 }
 
 /// Scans a character literal such as `'a'`, `'\n'` or `'\u{1F600}'`.
@@ -869,6 +886,28 @@ mod tests {
         let spans = lex_line(rust, line, &mut state);
         assert_covers(line, &spans);
         assert!(spans.iter().all(|s| s.kind != TokenKind::String));
+    }
+
+    #[test]
+    fn python_and_javascript_single_quoted_strings_highlight_as_strings() {
+        let reg = registry();
+        for (id, line, expected) in [
+            ("python", "name = 'hello world'", "'hello world'"),
+            ("javascript", "let s = 'a\\'b';", "'a\\'b'"),
+            ("sql", "select 'it''s' from t", "'it''s'"),
+        ] {
+            let language = reg.find(id).expect(id);
+            let mut state = LexerState::new();
+            let spans = lex_line(language, line, &mut state);
+            assert_covers(line, &spans);
+            let tokens = spans_text(line, &spans);
+            assert!(
+                tokens
+                    .iter()
+                    .any(|(text, kind)| *text == expected && *kind == TokenKind::String),
+                "{id}: {tokens:?}"
+            );
+        }
     }
 
     #[test]

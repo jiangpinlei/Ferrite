@@ -27,6 +27,11 @@ desktop.ini
 __pycache__/
 *.pyc
 
+# Local release tooling and version state (kept out of the repository)
+/scripts/ferrite.iss
+/scripts/pack-release.ps1
+/scripts/release/
+
 # Local agent workspace metadata
 .workbuddy/
 

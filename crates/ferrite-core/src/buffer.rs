@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::error::{FerriteError, Result};
-use crate::source::{MappedFile, Origin};
+use crate::source::{MappedFile, Origin, PagedFile, PAGED_CHUNK_BYTES};
 
 /// Which backing store a piece points into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,23 @@ impl PieceTable {
         }
     }
 
+    /// Creates a table over a file read in bounded windows on demand.
+    pub(crate) fn from_paged(file: PagedFile) -> Self {
+        let len = file.len();
+        let origin = Origin::Paged(std::sync::Arc::new(file));
+        let pieces = if len == 0 {
+            Vec::new()
+        } else {
+            vec![Piece::new(Source::Original, 0, len)]
+        };
+        Self {
+            origin,
+            add: Vec::new(),
+            pieces,
+            total_len: len,
+        }
+    }
+
     /// Total length of the document in bytes.
     pub(crate) fn len(&self) -> usize {
         self.total_len
@@ -147,6 +164,11 @@ impl PieceTable {
 
     /// Returns `true` if the original bytes come from a file mapping.
     pub(crate) fn is_file_backed(&self) -> bool {
+        self.origin.is_file_backed()
+    }
+
+    /// Returns `true` if the original bytes come from a live memory map.
+    pub(crate) fn is_mapped(&self) -> bool {
         self.origin.is_mapped()
     }
 
@@ -155,8 +177,11 @@ impl PieceTable {
     /// Windows refuses to replace a file that still has an active section
     /// mapping, so saving atomically through a temporary file requires the
     /// mapping to be dropped first. Piece offsets stay valid because the
-    /// original byte sequence is unchanged.
+    /// original byte sequence is unchanged. Paged (large-file) origins hold no
+    /// mapping and keep working through positional reads, so they are left
+    /// untouched.
     pub(crate) fn detach_from_file(&mut self) {
+        #[cfg(windows)]
         if let Origin::Mapped(file) = &self.origin {
             let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(file.bytes());
             self.origin = Origin::Memory(bytes);
@@ -175,7 +200,7 @@ impl PieceTable {
                 && piece.len == self.origin.len()
                 && piece.len == self.total_len
             {
-                return Some(self.origin.bytes());
+                return self.origin.as_slice();
             }
         }
         None
@@ -194,7 +219,10 @@ impl PieceTable {
             if range.start >= offset && range.end <= piece_end {
                 let local_start = range.start - offset;
                 let len = range.end - range.start;
-                return Ok(Cow::Borrowed(self.piece_slice(piece, local_start, len)));
+                if let Some(slice) = self.piece_slice(piece, local_start, len) {
+                    return Ok(Cow::Borrowed(slice));
+                }
+                break;
             }
             if piece_end >= range.end {
                 break;
@@ -214,8 +242,11 @@ impl PieceTable {
         let mut remaining = offset;
         for piece in &self.pieces {
             if remaining < piece.len {
-                let bytes = self.piece_slice(piece, remaining, 1);
-                return bytes.first().copied();
+                let absolute = piece.start.saturating_add(remaining);
+                return match piece.source {
+                    Source::Original => self.origin.byte_at(absolute),
+                    Source::Add => self.add.get(absolute).copied(),
+                };
             }
             remaining -= piece.len;
         }
@@ -223,6 +254,9 @@ impl PieceTable {
     }
 
     /// Calls `f` with each contiguous chunk intersecting `range`, in order.
+    ///
+    /// Paged origins are streamed through a bounded scratch buffer so a range
+    /// never causes the whole file to be copied into memory.
     pub(crate) fn for_each_chunk(
         &self,
         range: Range<usize>,
@@ -232,6 +266,7 @@ impl PieceTable {
         if range.is_empty() {
             return Ok(());
         }
+        let mut scratch: Vec<u8> = Vec::new();
         let mut piece_start = 0usize;
         for piece in &self.pieces {
             let piece_end = piece_start.saturating_add(piece.len);
@@ -245,7 +280,32 @@ impl PieceTable {
             let from = range.start.max(piece_start) - piece_start;
             let to = range.end.min(piece_end).saturating_sub(piece_start);
             if to > from {
-                f(self.piece_slice(piece, from, to - from));
+                let len = to - from;
+                if piece.source == Source::Original && !self.origin.is_mapped() {
+                    if let Some(slice) = self.piece_slice(piece, from, len) {
+                        f(slice);
+                    } else {
+                        let mut done = 0usize;
+                        while done < len {
+                            let step = (len - done).min(PAGED_CHUNK_BYTES);
+                            scratch.resize(step, 0);
+                            let absolute = piece.start.saturating_add(from).saturating_add(done);
+                            match &self.origin {
+                                Origin::Paged(file) => file.read_into(absolute, &mut scratch)?,
+                                _ => {
+                                    let slice =
+                                        self.piece_slice(piece, from + done, step).unwrap_or(&[]);
+                                    scratch.clear();
+                                    scratch.extend_from_slice(slice);
+                                }
+                            }
+                            f(&scratch);
+                            done += step;
+                        }
+                    }
+                } else if let Some(slice) = self.piece_slice(piece, from, len) {
+                    f(slice);
+                }
             }
             piece_start = piece_end;
         }
@@ -389,19 +449,13 @@ impl PieceTable {
         Ok(())
     }
 
-    fn piece_slice(&self, piece: &Piece, local_start: usize, len: usize) -> &[u8] {
-        let end = local_start.saturating_add(len);
+    fn piece_slice(&self, piece: &Piece, local_start: usize, len: usize) -> Option<&[u8]> {
+        let end = local_start.checked_add(len)?;
+        let start = piece.start.checked_add(local_start)?;
+        let end = piece.start.checked_add(end)?;
         match piece.source {
-            Source::Original => {
-                let start = piece.start.saturating_add(local_start);
-                let end = piece.start.saturating_add(end);
-                self.origin.bytes().get(start..end).unwrap_or(&[])
-            }
-            Source::Add => {
-                let start = piece.start.saturating_add(local_start);
-                let end = piece.start.saturating_add(end);
-                self.add.get(start..end).unwrap_or(&[])
-            }
+            Source::Original => self.origin.slice(start, end),
+            Source::Add => self.add.get(start..end),
         }
     }
 

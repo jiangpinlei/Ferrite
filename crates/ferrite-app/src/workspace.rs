@@ -217,11 +217,14 @@ fn read_entries(dir: &Path) -> io::Result<Vec<WorkspaceEntry>> {
         else {
             continue;
         };
-        entries.push(WorkspaceEntry {
-            name,
-            path,
-            is_dir: file_type.is_dir(),
-        });
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_symlink() {
+            fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
+        } else {
+            false
+        };
+        entries.push(WorkspaceEntry { name, path, is_dir });
     }
     entries.sort_by(|left, right| {
         right

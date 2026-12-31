@@ -5,8 +5,9 @@
 //!
 //! ## Design highlights
 //!
-//! - **Lazy large-file opening**: UTF-8 files are memory-mapped and never copied
-//!   into the heap. Opening only maps the file and builds a compact line index.
+//! - **Lazy large-file opening**: UTF-8 files are memory-mapped, and very large
+//!   files are read in bounded windows on demand, so opening never copies the
+//!   whole file into the heap. Only a compact line index is built.
 //! - **Piece table editing**: edits never move the original bytes; they append
 //!   to an add buffer and split the piece list. Undo/redo stores exact inverse
 //!   records instead of whole-document snapshots.
@@ -46,7 +47,7 @@ mod source;
 mod stats;
 mod undo;
 
-pub use document::Document;
+pub use document::{Document, DEFAULT_PAGED_FILE_THRESHOLD_BYTES};
 pub use editor::{Editor, Motion, Selection};
 pub use encoding::{
     decode, detect_encoding, encode_chunk, encode_cow, encode_text, is_valid_utf8, DecodedText,

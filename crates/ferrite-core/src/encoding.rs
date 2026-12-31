@@ -285,7 +285,15 @@ pub fn detect_encoding(bytes: &[u8]) -> Encoding {
 /// Appends `text` encoded in `encoding` to `out`.
 ///
 /// For encodings with a byte-order mark, the BOM is **not** written by this
-/// function; write [`Encoding::bom`] once before the first chunk.
+/// function; write [`Encoding::bom`] once before the first chunk. Characters
+/// that cannot be represented in the target legacy encoding are reported as
+/// [`FerriteError::Unencodable`] instead of being silently replaced with HTML
+/// numeric character references.
+///
+/// # Errors
+///
+/// Returns [`FerriteError::Unencodable`] when `encoding` cannot represent all
+/// characters in `text`.
 ///
 /// # Examples
 ///
@@ -293,10 +301,11 @@ pub fn detect_encoding(bytes: &[u8]) -> Encoding {
 /// use ferrite_core::{encode_chunk, Encoding};
 ///
 /// let mut out = Vec::new();
-/// encode_chunk(&mut out, "ab", Encoding::Utf8);
+/// encode_chunk(&mut out, "ab", Encoding::Utf8)?;
 /// assert_eq!(out, b"ab");
+/// # Ok::<(), ferrite_core::FerriteError>(())
 /// ```
-pub fn encode_chunk(out: &mut Vec<u8>, text: &str, encoding: Encoding) {
+pub fn encode_chunk(out: &mut Vec<u8>, text: &str, encoding: Encoding) -> crate::Result<()> {
     match encoding {
         Encoding::Utf8 | Encoding::Utf8Bom => out.extend_from_slice(text.as_bytes()),
         Encoding::Utf16Le => {
@@ -311,44 +320,59 @@ pub fn encode_chunk(out: &mut Vec<u8>, text: &str, encoding: Encoding) {
         }
         other => {
             if let Some(rs) = other.to_encoding_rs() {
-                let (cow, _, _) = rs.encode(text);
+                let (cow, _, had_unmappable) = rs.encode(text);
+                if had_unmappable {
+                    return Err(crate::FerriteError::Unencodable {
+                        encoding: other.label(),
+                    });
+                }
                 out.extend_from_slice(&cow);
             } else {
                 out.extend_from_slice(text.as_bytes());
             }
         }
     }
+    Ok(())
 }
 
 /// Encodes a whole string, including any BOM, into a new byte vector.
+///
+/// # Errors
+///
+/// Returns [`FerriteError::Unencodable`] when `encoding` cannot represent all
+/// characters in `text`.
 ///
 /// # Examples
 ///
 /// ```
 /// use ferrite_core::{encode_text, Encoding};
 ///
-/// assert_eq!(encode_text("hi", Encoding::Utf8Bom), b"\xEF\xBB\xBFhi");
+/// assert_eq!(encode_text("hi", Encoding::Utf8Bom)?, b"\xEF\xBB\xBFhi");
+/// # Ok::<(), ferrite_core::FerriteError>(())
 /// ```
-#[must_use]
-pub fn encode_text(text: &str, encoding: Encoding) -> Vec<u8> {
+pub fn encode_text(text: &str, encoding: Encoding) -> crate::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() + encoding.bom().len());
     out.extend_from_slice(encoding.bom());
-    encode_chunk(&mut out, text, encoding);
-    out
+    encode_chunk(&mut out, text, encoding)?;
+    Ok(out)
 }
 
 /// Encodes one chunk of text, borrowed for UTF-8 and owned otherwise.
 ///
 /// This helper is used by the save path when a single contiguous slice is
 /// already available and no chunking is necessary.
-#[must_use]
-pub fn encode_cow<'a>(text: &'a str, encoding: Encoding) -> Cow<'a, [u8]> {
+///
+/// # Errors
+///
+/// Returns [`FerriteError::Unencodable`] when `encoding` cannot represent all
+/// characters in `text`.
+pub fn encode_cow<'a>(text: &'a str, encoding: Encoding) -> crate::Result<Cow<'a, [u8]>> {
     match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom => Cow::Borrowed(text.as_bytes()),
+        Encoding::Utf8 | Encoding::Utf8Bom => Ok(Cow::Borrowed(text.as_bytes())),
         other => {
             let mut out = Vec::with_capacity(text.len());
-            encode_chunk(&mut out, text, other);
-            Cow::Owned(out)
+            encode_chunk(&mut out, text, other)?;
+            Ok(Cow::Owned(out))
         }
     }
 }
@@ -368,7 +392,7 @@ mod tests {
     #[test]
     fn utf16_roundtrip_both_endians() {
         for encoding in [Encoding::Utf16Le, Encoding::Utf16Be] {
-            let bytes = encode_text("Ferrite 编辑器", encoding);
+            let bytes = encode_text("Ferrite 编辑器", encoding).expect("encode");
             let decoded = decode(&bytes, encoding);
             assert_eq!(decoded.text, "Ferrite 编辑器");
             assert!(!decoded.had_errors);
@@ -391,14 +415,24 @@ mod tests {
             Encoding::EucKr,
             Encoding::Windows1252,
         ] {
-            let bytes = encode_text("abc 123", encoding);
+            let bytes = encode_text("abc 123", encoding).expect("encode");
             let decoded = decode(&bytes, encoding);
             assert_eq!(decoded.text, "abc 123", "encoding {encoding:?}");
         }
-        let gb = encode_text("中文测试", Encoding::Gb18030);
+        let gb = encode_text("中文测试", Encoding::Gb18030).expect("encode gb");
         let decoded = decode(&gb, Encoding::Gb18030);
         assert_eq!(decoded.text, "中文测试");
         assert!(!decoded.had_errors);
+    }
+
+    #[test]
+    fn unencodable_characters_are_rejected_instead_of_entity_encoded() {
+        let err = encode_text("emoji 😀", Encoding::Windows1252).expect_err("must reject");
+        assert_eq!(err.code(), "unencodable");
+        assert_eq!(
+            encode_text("café", Encoding::Windows1252).expect("é fits"),
+            b"caf\xE9"
+        );
     }
 
     #[test]
@@ -419,8 +453,14 @@ mod tests {
     fn encode_chunk_matches_encode_text() {
         let mut out = Vec::new();
         out.extend_from_slice(Encoding::Utf16Le.bom());
-        encode_chunk(&mut out, "hi", Encoding::Utf16Le);
-        assert_eq!(out, encode_text("hi", Encoding::Utf16Le));
-        assert_eq!(encode_cow("hi", Encoding::Utf8).as_ref(), b"hi");
+        encode_chunk(&mut out, "hi", Encoding::Utf16Le).expect("encode");
+        assert_eq!(
+            out,
+            encode_text("hi", Encoding::Utf16Le).expect("encode text")
+        );
+        assert_eq!(
+            encode_cow("hi", Encoding::Utf8).expect("cow").as_ref(),
+            b"hi"
+        );
     }
 }

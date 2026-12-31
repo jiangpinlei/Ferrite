@@ -357,6 +357,22 @@ pub struct AppConfig {
     pub markdown_rich: bool,
     /// Whether typing a bracket or quote inserts the matching pair.
     pub auto_close_brackets: bool,
+    /// Remembered find-dialog options and query mode.
+    pub search_case_sensitive: bool,
+    /// Remembered "whole word" search option.
+    pub search_whole_word: bool,
+    /// Remembered search mode: `normal`, `extended` or `regex`.
+    pub search_mode: String,
+    /// Remembered regex dot-matches-newline option.
+    pub search_match_newline: bool,
+    /// Remembered reverse-search option.
+    pub search_backward: bool,
+    /// Remembered wrap-around option.
+    pub search_wrap_around: bool,
+    /// Remembered "in selection" option.
+    pub search_in_selection: bool,
+    /// Whether the find dialog is pinned to the top of the window.
+    pub search_pinned: bool,
     /// Most recently opened files, newest first.
     pub recent_files: Vec<PathBuf>,
     /// Most recently opened workspace folders, newest first.
@@ -388,6 +404,14 @@ impl Default for AppConfig {
             show_indent_guides: true,
             markdown_rich: true,
             auto_close_brackets: true,
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_mode: "normal".to_owned(),
+            search_match_newline: false,
+            search_backward: false,
+            search_wrap_around: true,
+            search_in_selection: false,
+            search_pinned: false,
             recent_files: Vec::new(),
             recent_folders: Vec::new(),
             ssh_connections: Vec::new(),
@@ -409,6 +433,10 @@ impl AppConfig {
         self.large_file_threshold_bytes = self
             .large_file_threshold_bytes
             .clamp(1024 * 1024, 16 * 1024 * 1024 * 1024);
+        self.search_mode = self.search_mode.trim().to_ascii_lowercase();
+        if !matches!(self.search_mode.as_str(), "normal" | "extended" | "regex") {
+            self.search_mode = "normal".to_owned();
+        }
         if self
             .workspace_folder
             .as_ref()

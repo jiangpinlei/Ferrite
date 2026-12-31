@@ -7,13 +7,14 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use ferrite_config::RemoteLocation;
-use ferrite_core::{Document, Editor};
+use ferrite_core::{find_all, Document, Editor, SearchOptions};
 use ferrite_syntax::{lex_line, Language, LexerState};
 
 use crate::column::ColumnSelection;
-use crate::folding::{FoldRegion, FoldingState, FOLD_LIMIT_BYTES};
+use crate::folding::{FoldRegion, FoldingState};
 use crate::text::{build_display_line, DisplayLine};
 
 /// Distance between stored lexer-state checkpoints, in lines.
@@ -258,6 +259,30 @@ impl HighlightCache {
     }
 }
 
+/// Lightweight on-disk identity used to notice external edits to open files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    /// File length in bytes.
+    pub(crate) len: u64,
+    /// Last modification time, when the filesystem reports one.
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    /// Captures the current stamp of `path`, or `None` when it is missing or
+    /// not a regular file.
+    pub(crate) fn read(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 /// One open document shown in the tab bar.
 #[derive(Debug)]
 pub(crate) struct Tab {
@@ -301,6 +326,18 @@ pub(crate) struct Tab {
     /// Line count seen during the previous synchronisation, used to shift
     /// bookmarks across insertions and deletions.
     seen_line_count: usize,
+    /// Last observed on-disk stamp for a local file; `None` for untitled and
+    /// remote-cache tabs.
+    pub(crate) disk_stamp: Option<FileStamp>,
+    /// Whether the backing local file has been observed missing on disk.
+    pub(crate) disk_missing: bool,
+    /// Clipboard text emitted by the editor view, drained by the app into
+    /// the clipboard history.
+    pub(crate) pending_clipboard: Option<String>,
+    /// Cached key (selected word, editor revision) for the smart highlight.
+    smart_highlight_key: Option<(String, u64)>,
+    /// Ranges of the selected word's other occurrences in this document.
+    pub(crate) smart_highlight_ranges: Vec<Range<usize>>,
 }
 
 impl Tab {
@@ -333,7 +370,53 @@ impl Tab {
             marks: Vec::new(),
             marks_revision: seen_revision,
             seen_line_count,
+            disk_stamp: None,
+            disk_missing: false,
+            pending_clipboard: None,
+            smart_highlight_key: None,
+            smart_highlight_ranges: Vec::new(),
         }
+    }
+
+    /// Recomputes the "smart highlighter" ranges for the currently selected
+    /// single-line text (used by double-click word highlighting). Matching is
+    /// case-sensitive and, for identifier-like selections, whole-word.
+    pub(crate) fn sync_smart_highlight(&mut self) {
+        let selection = self.editor.selection();
+        if self.editor.has_multiple_selections() || selection.is_empty() {
+            if self.smart_highlight_key.take().is_some() {
+                self.smart_highlight_ranges.clear();
+            }
+            return;
+        }
+        let Some(text) = self.editor.selected_text() else {
+            if self.smart_highlight_key.take().is_some() {
+                self.smart_highlight_ranges.clear();
+            }
+            return;
+        };
+        if text.is_empty() || text.len() > 160 || text.contains('\n') || text.trim().is_empty() {
+            if self.smart_highlight_key.take().is_some() {
+                self.smart_highlight_ranges.clear();
+            }
+            return;
+        }
+        let key = (text.clone(), self.editor.revision());
+        if self.smart_highlight_key.as_ref() == Some(&key) {
+            return;
+        }
+        let is_word = text.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+        let options = SearchOptions {
+            case_sensitive: true,
+            whole_word: is_word,
+            ..SearchOptions::default()
+        };
+        let ranges = match find_all(self.editor.document(), &text, &options) {
+            Ok(matches) => matches.into_iter().map(|m| m.range()).collect(),
+            Err(_) => Vec::new(),
+        };
+        self.smart_highlight_key = Some(key);
+        self.smart_highlight_ranges = ranges;
     }
 
     /// Returns the mark ranges when they still match the current revision.
@@ -469,7 +552,7 @@ impl Tab {
 
     /// Brings folding regions in sync with the current document revision and
     /// language.
-    pub(crate) fn sync_folding(&mut self, language: Option<&Language>) {
+    pub(crate) fn sync_folding(&mut self, language: Option<&Language>, max_bytes: u64) {
         let edit_line = self
             .editor
             .document()
@@ -479,7 +562,7 @@ impl Tab {
             language,
             self.editor.revision(),
             Some(edit_line),
-            FOLD_LIMIT_BYTES,
+            max_bytes,
         );
     }
 
@@ -778,7 +861,7 @@ mod tests {
             "data.json",
             "json",
         );
-        tab.sync_folding(Some(json));
+        tab.sync_folding(Some(json), u64::MAX);
         assert_eq!(tab.fold_region(0).map(|r| r.end), Some(5));
         tab.editor.set_caret(12).expect("caret inside");
         assert!(tab.toggle_fold(0).expect("toggle"));
@@ -802,7 +885,7 @@ mod tests {
             "data.json",
             "json",
         );
-        tab.sync_folding(Some(json));
+        tab.sync_folding(Some(json), u64::MAX);
         assert!(tab.has_foldable_regions());
         assert!(!tab.has_folded_regions());
         // Line 2 (the "1" element) is inside the array region starting on line 1.
@@ -823,11 +906,31 @@ mod tests {
             "data.json",
             "json",
         );
-        plain.sync_folding(Some(json));
+        plain.sync_folding(Some(json), u64::MAX);
         plain
             .editor
             .set_caret(plain.editor.document().len())
             .expect("caret");
         assert_eq!(plain.toggle_fold_at_caret().expect("toggle"), None);
+    }
+
+    #[test]
+    fn smart_highlight_matches_whole_word_case_sensitively() {
+        let mut editor = Editor::from_text("foo foobar foo Foo\nfoo");
+        editor.select_range(0..3).expect("select first foo");
+        let mut tab = Tab::new(1, editor, "t.txt", "plain");
+        tab.sync_smart_highlight();
+        assert_eq!(tab.smart_highlight_ranges, vec![0..3, 11..14, 19..22]);
+        // Clearing the selection clears the highlight cache.
+        tab.editor.set_caret(3).expect("collapse selection");
+        tab.sync_smart_highlight();
+        assert!(tab.smart_highlight_ranges.is_empty());
+        // Multi-cursor selections also disable smart highlighting.
+        tab.editor.select_range(0..3).expect("reselect");
+        tab.editor
+            .select_ranges(&[0..3, 19..22], 10)
+            .expect("multi ranges");
+        tab.sync_smart_highlight();
+        assert!(tab.smart_highlight_ranges.is_empty());
     }
 }
