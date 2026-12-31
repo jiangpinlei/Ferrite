@@ -82,6 +82,10 @@ pub(crate) struct BinaryView {
     selected: Option<BinaryCursor>,
     /// High nibble of the byte currently being typed in Hex mode.
     pending_nibble: Option<(u64, u8)>,
+    /// Pointer grab offset inside the vertical scrollbar thumb while dragging.
+    scroll_drag: Option<f32>,
+    /// Fractional wheel delta carried across frames for smooth scrolling.
+    scroll_accum: f32,
 }
 
 impl BinaryView {
@@ -105,6 +109,8 @@ impl BinaryView {
             dirty: false,
             selected: None,
             pending_nibble: None,
+            scroll_drag: None,
+            scroll_accum: 0.0,
         })
     }
 
@@ -497,6 +503,54 @@ fn describe_byte(offset: u64, byte: u8) -> String {
     )
 }
 
+/// Resolved geometry of the binary view's vertical scrollbar.
+#[derive(Debug, Clone, Copy)]
+struct BinaryScrollbar {
+    track: Rect,
+    thumb: Rect,
+    max_scroll: u64,
+    travel: f32,
+}
+
+/// Computes the scrollbar track/thumb for the binary view. Returns `None`
+/// when every row already fits in the viewport.
+fn binary_scrollbar_geometry(
+    viewport_right: f32,
+    top: f32,
+    bottom: f32,
+    visible_rows: usize,
+    total_rows: u64,
+    scroll_row: u64,
+) -> Option<BinaryScrollbar> {
+    if total_rows <= visible_rows as u64 || bottom <= top {
+        return None;
+    }
+    let track = Rect::from_min_max(
+        pos2(viewport_right - 16.0, top),
+        pos2(viewport_right - 2.0, bottom),
+    );
+    let track_height = track.height();
+    let ratio = visible_rows as f32 / total_rows as f32;
+    let thumb_height = (track_height * ratio).clamp(24.0_f32.min(track_height), track_height);
+    let travel = (track_height - thumb_height).max(0.0);
+    let max_scroll = total_rows.saturating_sub(visible_rows as u64);
+    let progress = if max_scroll > 0 {
+        (scroll_row as f32 / max_scroll as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb = Rect::from_min_size(
+        pos2(track.left() + 3.0, track.top() + travel * progress),
+        egui::vec2((track.width() - 6.0).max(4.0), thumb_height),
+    );
+    Some(BinaryScrollbar {
+        track,
+        thumb,
+        max_scroll,
+        travel,
+    })
+}
+
 impl FerriteApp {
     /// Switches the active tab to hexadecimal or binary view.
     ///
@@ -728,6 +782,17 @@ impl FerriteApp {
         let addr_digits = format!("{:X}", len.saturating_sub(1)).len().max(8);
         let layout = BinaryRowLayout::new(mode, cols, addr_digits);
         let text_left = rect.left() + 12.0;
+        let pointer = ui.input(|input| input.pointer.interact_pos());
+        let scroll_track_hit = if total_rows > visible_rows as u64 {
+            Some(Rect::from_min_max(
+                pos2(rect.right() - 16.0, rows_top),
+                pos2(rect.right() - 2.0, content_bottom),
+            ))
+        } else {
+            None
+        };
+        let pointer_over_scrollbar =
+            pointer.is_some_and(|pos| scroll_track_hit.is_some_and(|track| track.contains(pos)));
 
         let mut pending_status: Option<String> = None;
         {
@@ -741,13 +806,16 @@ impl FerriteApp {
             if hovered {
                 let delta = ui.input(|input| input.smooth_scroll_delta.y);
                 if delta != 0.0 {
-                    let rows = (delta / row_height).round() as i64;
-                    let next = if rows >= 0 {
-                        binary.scroll_row.saturating_sub(rows as u64)
-                    } else {
-                        binary.scroll_row.saturating_add(rows.unsigned_abs())
-                    };
-                    binary.scroll_row = next.min(max_scroll);
+                    binary.scroll_accum += delta;
+                    let rows = (binary.scroll_accum / row_height).trunc() as i64;
+                    if rows != 0 {
+                        binary.scroll_accum -= rows as f32 * row_height;
+                        binary.scroll_row = if rows > 0 {
+                            binary.scroll_row.saturating_sub(rows as u64)
+                        } else {
+                            binary.scroll_row.saturating_add(rows.unsigned_abs())
+                        };
+                    }
                 }
             }
             if hovered || focused {
@@ -783,8 +851,56 @@ impl FerriteApp {
                 binary.scroll_row = binary.scroll_row.min(max_scroll);
             }
 
+            // Vertical scrollbar: click track to jump, drag thumb to scrub.
+            let (pointer_down, pointer_pressed) = ui.input(|input| {
+                (
+                    input.pointer.primary_down(),
+                    input.pointer.primary_pressed(),
+                )
+            });
+            if let Some(bar) = binary_scrollbar_geometry(
+                rect.right(),
+                rows_top,
+                content_bottom,
+                visible_rows,
+                total_rows,
+                binary.scroll_row,
+            ) {
+                if pointer_pressed {
+                    if let Some(pos) = pointer.filter(|pos| bar.track.contains(*pos)) {
+                        if bar.thumb.contains(pos) {
+                            binary.scroll_drag = Some(pos.y - bar.thumb.top());
+                        } else {
+                            let grab = bar.thumb.height() * 0.5;
+                            binary.scroll_drag = Some(grab);
+                            let top = (pos.y - bar.track.top() - grab).clamp(0.0, bar.travel);
+                            binary.scroll_row = if bar.travel > 0.0 {
+                                ((top / bar.travel) * bar.max_scroll as f32).round() as u64
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                } else if pointer_down {
+                    if let (Some(grab), Some(pos)) = (binary.scroll_drag, pointer) {
+                        let top = (pos.y - bar.track.top() - grab).clamp(0.0, bar.travel);
+                        binary.scroll_row = if bar.travel > 0.0 {
+                            ((top / bar.travel) * bar.max_scroll as f32).round() as u64
+                        } else {
+                            0
+                        };
+                    }
+                }
+                if !pointer_down {
+                    binary.scroll_drag = None;
+                }
+                binary.scroll_row = binary.scroll_row.min(bar.max_scroll);
+            } else {
+                binary.scroll_drag = None;
+            }
+
             // Mouse click selects the byte (and bit, in Bits mode) under it.
-            if response.clicked() {
+            if response.clicked() && !pointer_over_scrollbar {
                 if let Some(pos) = response.interact_pointer_pos() {
                     if rect.contains(pos) && pos.y >= rows_top && pos.y < content_bottom {
                         let row_in_view = ((pos.y - rows_top) / row_height).floor() as u64;
@@ -867,7 +983,7 @@ impl FerriteApp {
             self.status_message = message;
         }
 
-        let (scroll_row, selected, dirty, patch_count) = self
+        let (scroll_row, selected, dirty, patch_count, dragging_scroll) = self
             .tabs
             .get(tab_index)
             .and_then(|tab| tab.binary.as_ref())
@@ -877,9 +993,10 @@ impl FerriteApp {
                     binary.selected,
                     binary.is_dirty(),
                     binary.patch_count(),
+                    binary.scroll_drag.is_some(),
                 )
             })
-            .unwrap_or((0, None, false, 0));
+            .unwrap_or((0, None, false, 0, false));
 
         // Header row.
         painter.text(
@@ -893,7 +1010,11 @@ impl FerriteApp {
         let pointer = ui.input(|input| input.pointer.interact_pos());
         let mut hover_text: Option<String> = None;
         let hovered_cell = pointer.and_then(|pos| {
-            if !rect.contains(pos) || pos.y < rows_top || pos.y >= content_bottom {
+            if pointer_over_scrollbar
+                || !rect.contains(pos)
+                || pos.y < rows_top
+                || pos.y >= content_bottom
+            {
                 return None;
             }
             let row_in_view = ((pos.y - rows_top) / row_height).floor() as u64;
@@ -989,26 +1110,30 @@ impl FerriteApp {
             );
         }
 
-        // Vertical scrollbar indicator (wheel/keys drive scrolling).
-        if total_rows > visible_rows as u64 {
-            let track = Rect::from_min_max(
-                pos2(rect.right() - 10.0, rows_top),
-                pos2(rect.right() - 4.0, content_bottom),
-            );
-            painter.rect_filled(track, 3.0, palette.hover_bg);
-            let ratio = visible_rows as f32 / total_rows as f32;
-            let thumb_height = (track.height() * ratio).clamp(24.0, track.height());
-            let travel = (track.height() - thumb_height).max(0.0);
-            let progress = if total_rows > visible_rows as u64 {
-                scroll_row as f32 / (total_rows - visible_rows as u64) as f32
+        // Vertical scrollbar: clickable track and draggable thumb.
+        if let Some(bar) = binary_scrollbar_geometry(
+            rect.right(),
+            rows_top,
+            content_bottom,
+            visible_rows,
+            total_rows,
+            scroll_row,
+        ) {
+            let track_hovered = pointer_over_scrollbar;
+            let track_color = if track_hovered || dragging_scroll {
+                palette.hover_bg
             } else {
-                0.0
+                palette.hover_bg.gamma_multiply(0.45)
             };
-            let thumb = Rect::from_min_size(
-                pos2(track.left(), track.top() + travel * progress),
-                egui::vec2(track.width(), thumb_height),
-            );
-            painter.rect_filled(thumb, 3.0, palette.line_number.gamma_multiply(0.7));
+            painter.rect_filled(bar.track, 4.0, track_color);
+            let thumb_color = if dragging_scroll {
+                palette.accent
+            } else if track_hovered {
+                palette.line_number
+            } else {
+                palette.line_number.gamma_multiply(0.8)
+            };
+            painter.rect_filled(bar.thumb, 4.0, thumb_color);
         }
 
         // Footer: byte under the pointer, or editing hint and dirty state.
@@ -1078,6 +1203,20 @@ mod tests {
             describe_byte(0x12, 0x41),
             "偏移 0x00000012  十六进制 0x41  十进制  65  二进制 01000001  ASCII 'A'"
         );
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_top_bottom_and_clamps_overscroll() {
+        assert!(binary_scrollbar_geometry(800.0, 0.0, 100.0, 20, 20, 0).is_none());
+        let top = binary_scrollbar_geometry(800.0, 0.0, 100.0, 20, 80, 0).expect("top");
+        let mid = binary_scrollbar_geometry(800.0, 0.0, 100.0, 20, 80, 30).expect("mid");
+        let bottom = binary_scrollbar_geometry(800.0, 0.0, 100.0, 20, 80, 60).expect("bottom");
+        let clamped = binary_scrollbar_geometry(800.0, 0.0, 100.0, 20, 80, 500).expect("clamped");
+        assert_eq!(top.thumb.top(), top.track.top());
+        assert!(mid.thumb.top() > top.thumb.top() && mid.thumb.top() < bottom.thumb.top());
+        assert!((bottom.thumb.bottom() - bottom.track.bottom()).abs() < 0.01);
+        assert!((clamped.thumb.top() - bottom.thumb.top()).abs() < 0.01);
+        assert_eq!(top.max_scroll, 60);
     }
 
     #[test]
