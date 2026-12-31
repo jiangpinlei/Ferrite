@@ -331,6 +331,14 @@ impl Document {
         self.path = Some(path.into());
     }
 
+    /// Removes the file path so the document behaves as an untitled buffer.
+    ///
+    /// Used when a restored backup buffer is untitled: the backup file is only
+    /// a recovery snapshot and must never become the save target.
+    pub fn clear_path(&mut self) {
+        self.path = None;
+    }
+
     /// Returns the file name portion of the path, if available.
     #[must_use]
     pub fn file_name(&self) -> Option<&str> {

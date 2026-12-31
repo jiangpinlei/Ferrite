@@ -985,18 +985,38 @@ impl FerriteApp {
         let backup_dir = self.backup_dir.clone();
         let mut any = false;
         for entry in snapshot.tabs.iter().take(MAX_SESSION_FILES) {
+            // Older builds could save a restored untitled buffer into its own
+            // backup file and record that `.bak` path in the session. Detect
+            // such entries so they are repaired back into untitled buffers
+            // instead of being reopened as files named `*.bak`.
+            let legacy_backup_path = entry
+                .path
+                .as_deref()
+                .filter(|path| path.starts_with(&backup_dir))
+                .map(Path::to_path_buf);
+            let entry_path: Option<&Path> = if legacy_backup_path.is_some() {
+                None
+            } else {
+                entry.path.as_deref()
+            };
             let backup_path = entry
                 .backup
                 .as_deref()
                 .and_then(safe_backup_name)
-                .map(|name| backup_dir.join(name));
-            let restored_from_backup =
-                entry.dirty && backup_path.as_ref().is_some_and(|path| path.is_file());
+                .map(|name| backup_dir.join(name))
+                .or_else(|| {
+                    legacy_backup_path
+                        .as_ref()
+                        .filter(|path| path.is_file())
+                        .cloned()
+                });
+            let restored_from_backup = (entry.dirty || legacy_backup_path.is_some())
+                && backup_path.as_ref().is_some_and(|path| path.is_file());
 
             // File-backed tab whose file still exists on disk and has no
             // unsaved backup to restore.
             if !restored_from_backup {
-                if let Some(path) = entry.path.as_deref().filter(|path| path.is_file()) {
+                if let Some(path) = entry_path.filter(|path| path.is_file()) {
                     let before = self.tabs.len();
                     if self.open_file_quiet(path).is_ok() {
                         let index = if self.tabs.len() > before {
@@ -1032,48 +1052,38 @@ impl FerriteApp {
 
             // Untitled tab, or a file deleted since the snapshot. Without a
             // backup there is nothing to show for a missing file.
-            if !restored_from_backup && entry.path.is_some() {
+            if !restored_from_backup && entry_path.is_some() {
                 continue;
             }
             let language_id = entry
                 .language
                 .clone()
                 .filter(|id| self.registry.find(id).is_some())
-                .unwrap_or_else(|| match entry.path.as_deref() {
+                .unwrap_or_else(|| match entry_path {
                     Some(path) => self.detect_language(path),
                     None => "plain".to_owned(),
                 });
             let mut editor = if restored_from_backup {
                 let backup = backup_path.as_ref().expect("checked above");
-                // Open the backup through the paged reader so restoring a huge
-                // dirty buffer does not read the whole file into heap. Threshold
-                // 1 forces the non-mapped paged backend, which also keeps the
-                // backup replaceable while the restored tab is open.
-                match ferrite_core::Document::open_with_threshold(backup, 1) {
-                    Ok(document) => Editor::from_document(document),
-                    Err(_) => match std::fs::read_to_string(backup) {
-                        Ok(text) => Editor::from_text(&text),
-                        Err(_) => continue,
-                    },
-                }
-            } else {
-                Editor::new()
-            };
-            if restored_from_backup {
-                if let Some(path) = entry.path.as_ref() {
-                    // Restore the original binding for a remote cache or a
-                    // file deleted since the snapshot, so saving still writes
-                    // back to the right remote/local path instead of becoming
-                    // an unrelated untitled buffer.
+                // Restore the original binding for a remote cache or a file
+                // deleted since the snapshot, so saving still writes back to
+                // the right remote/local path. Untitled buffers must have no
+                // path: otherwise Save target becomes the backup `.bak` file.
+                if let Some(path) = entry_path {
                     if entry.remote.is_some() {
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
                     }
-                    editor.document_mut().set_path(path.clone());
                 }
-            }
-            if entry.dirty {
+                let Some(editor) = open_restored_backup(backup, entry_path) else {
+                    continue;
+                };
+                editor
+            } else {
+                Editor::new()
+            };
+            if entry.dirty || legacy_backup_path.is_some() {
                 editor.set_dirty(true);
             }
             apply_saved_line_ending(&mut editor, entry.line_ending.as_deref());
@@ -1083,16 +1093,21 @@ impl FerriteApp {
                 &mut editor,
                 &language_id,
             );
-            let name = if !entry.title.is_empty() {
+            let mut name = if !entry.title.is_empty() {
                 entry.title.clone()
-            } else if let Some(path) = entry.path.as_deref() {
+            } else if let Some(path) = entry_path {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string())
             } else {
                 continue;
             };
-            if entry.path.is_none() {
+            if legacy_backup_path.is_some() && name.ends_with(".bak") {
+                if let Some(recovered) = untitled_title_from_backup_name(&name) {
+                    name = recovered;
+                }
+            }
+            if entry_path.is_none() {
                 if let Some(number) = untitled_number(&name) {
                     self.untitled_counter = self.untitled_counter.max(number);
                 }
@@ -1104,7 +1119,7 @@ impl FerriteApp {
                 tab.remote = Some(target.clone());
                 tab.display_name = remote::display_name(&target);
                 tab.disk_stamp = None;
-            } else if let Some(path) = entry.path.as_ref() {
+            } else if let Some(path) = entry_path {
                 tab.disk_stamp = FileStamp::read(path);
                 tab.disk_missing = tab.disk_stamp.is_none();
             }
@@ -3867,6 +3882,52 @@ fn make_owner_writable(permissions: &mut std::fs::Permissions) {
     }
 }
 
+/// Opens a recovery backup into an editor and binds it to `original_path`.
+///
+/// A backup file is only a snapshot of an unsaved buffer. Untitled buffers
+/// pass `original_path = None`, so the document's path is explicitly cleared
+/// and Save prompts for a real destination instead of overwriting the `.bak`
+/// file inside the configuration directory.
+fn open_restored_backup(backup: &Path, original_path: Option<&Path>) -> Option<Editor> {
+    // Threshold 1 forces the non-mapped paged backend, which also keeps the
+    // backup replaceable while the restored tab is open.
+    let mut editor = match ferrite_core::Document::open_with_threshold(backup, 1) {
+        Ok(document) => Editor::from_document(document),
+        Err(_) => match std::fs::read_to_string(backup) {
+            Ok(text) => Editor::from_text(&text),
+            Err(_) => return None,
+        },
+    };
+    match original_path {
+        Some(path) => editor.document_mut().set_path(path.to_path_buf()),
+        None => editor.document_mut().clear_path(),
+    }
+    Some(editor)
+}
+
+/// Recovers `"Untitled 1"` from a legacy backup file name such as
+/// `"Untitled 1-fc7f4d19cb70d4ec.bak"`.
+fn untitled_title_from_backup_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".bak")?;
+    if stem.len() < 18 || !stem.is_char_boundary(stem.len() - 17) {
+        return None;
+    }
+    let separator = stem.len() - 17;
+    if stem.as_bytes().get(separator) != Some(&b'-') {
+        return None;
+    }
+    let hash = &stem[separator + 1..];
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let title = stem[..separator].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
+    }
+}
+
 fn backup_file_name(tab: &Tab) -> String {
     let key = match tab.editor.document().path() {
         Some(path) => format!("path:{}", path.to_string_lossy()),
@@ -4113,6 +4174,46 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.join("paged.bak")).expect("read backup"),
             body.as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_untitled_backup_is_not_bound_to_bak_file() {
+        let dir = std::env::temp_dir().join(format!("ferrite-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let backup = dir.join("Untitled 1-fc7f4d19cb70d4ec.bak");
+        std::fs::write(&backup, "lsaasd").expect("write backup");
+
+        let mut editor = open_restored_backup(&backup, None).expect("restore untitled");
+        assert_eq!(editor.document().path(), None);
+        // Saving before choosing a destination must fail as an untitled
+        // buffer rather than silently overwriting the backup file.
+        assert!(editor.save().is_err());
+        let target = dir.join("saved.txt");
+        editor.save_as(&target).expect("save as");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read saved"),
+            "lsaasd"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("backup untouched"),
+            "lsaasd"
+        );
+
+        // File-backed dirty buffers still get their original path restored.
+        let original = dir.join("notes.txt");
+        let bound = open_restored_backup(&backup, Some(&original)).expect("restore file");
+        assert_eq!(bound.document().path(), Some(original.as_path()));
+
+        assert_eq!(
+            untitled_title_from_backup_name("Untitled 1-fc7f4d19cb70d4ec.bak").as_deref(),
+            Some("Untitled 1")
+        );
+        assert_eq!(untitled_title_from_backup_name("notes.txt.bak"), None);
+        assert_eq!(
+            untitled_title_from_backup_name("Untitled 2-zzzzzzzzzzzzzzzz.bak"),
+            None
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
