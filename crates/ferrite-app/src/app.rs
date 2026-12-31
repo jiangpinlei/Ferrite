@@ -807,15 +807,16 @@ impl FerriteApp {
             startup_notes,
         };
 
-        for path in initial_files {
-            app.open_file(path);
-        }
-        if app.tabs.is_empty() && initial_files.is_empty() && app.config.restore_session {
+        if app.config.restore_session {
             // Restore the tabs left open in the previous session (tab order,
             // active tab, untitled buffers and unsaved edits from the backup
-            // folder), like Notepad++'s session snapshot. Only when no snapshot
-            // exists yet does the older file-only session list apply; never
-            // fall back to opening the recent-files history.
+            // folder), like Notepad++'s session snapshot. This must also run
+            // when the process was started with files (for example by
+            // double-clicking a file in Explorer): otherwise opening another
+            // document would silently discard every previously open/unsaved
+            // tab. Initial files are opened on top of the restored tabs below.
+            // Only when no snapshot exists yet does the older file-only
+            // session list apply; never fall back to recent-files history.
             let path = app.session_path.clone();
             let restored = match SessionSnapshot::load(&path) {
                 Ok(Some(snapshot)) if !snapshot.tabs.is_empty() => app.restore_snapshot(&snapshot),
@@ -831,11 +832,11 @@ impl FerriteApp {
                 app.persist_session();
             }
         }
+        for path in initial_files {
+            app.open_file(path);
+        }
         if app.tabs.is_empty() {
             app.new_tab();
-        }
-        if !initial_files.is_empty() && !app.tabs.is_empty() {
-            app.active = 0;
         }
         let notes = std::mem::take(&mut app.startup_notes);
         if !notes.is_empty() {
