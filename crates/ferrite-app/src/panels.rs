@@ -596,13 +596,16 @@ impl FerriteApp {
             menu_toggle(ui, self, "view.split_toggle", self.split_view.is_some());
             ui.separator();
             let palette = self.palette;
-            let binary_tab = self.active_tab().is_some_and(|tab| tab.binary.is_some());
+            let binary_mode = self
+                .active_tab()
+                .and_then(|tab| tab.binary.as_ref().map(|binary| binary.mode));
+            let binary_tab = binary_mode.is_some();
             if menu_action(
                 ui,
                 &palette,
                 Some(Icon::File),
                 "十六进制视图 (Hex)",
-                !binary_tab,
+                binary_mode != Some(crate::binary_view::BinaryMode::Hex),
             )
             .clicked()
             {
@@ -614,7 +617,7 @@ impl FerriteApp {
                 &palette,
                 Some(Icon::File),
                 "二进制视图 (Bits)",
-                !binary_tab,
+                binary_mode != Some(crate::binary_view::BinaryMode::Binary),
             )
             .clicked()
             {
@@ -1313,15 +1316,21 @@ impl FerriteApp {
                         let display_name = tab.display_name.clone();
                         let mode_label = binary.mode.label();
                         let byte_len = binary.len;
-                        let location = binary
-                            .path
-                            .display()
-                            .to_string();
+                        let dirty = binary.is_dirty();
+                        let patch_count = binary.patch_count();
+                        let location = binary.path.display().to_string();
                         let status_message = self.status_message.clone();
                         status_label(ui, &display_name, palette.fg, STATUS_FONT_SIZE)
                             .on_hover_text(location);
                         status_label(ui, mode_label, palette.accent, STATUS_FONT_SIZE);
-                        status_label(ui, "只读", palette.token_color(ferrite_syntax::TokenKind::Constant), STATUS_FONT_SIZE);
+                        if dirty {
+                            status_label(
+                                ui,
+                                &format!("● 未保存（{patch_count} 字节）"),
+                                palette.dirty,
+                                STATUS_FONT_SIZE,
+                            );
+                        }
                         status_label(
                             ui,
                             &format!("{byte_len} 字节"),
@@ -5315,7 +5324,7 @@ fn draw_tab(
 ) -> (egui::Response, Rect) {
     let title = &tab.display_name;
     let font = FontId::proportional(12.0);
-    let dirty = tab.editor.is_dirty();
+    let dirty = tab.is_dirty();
     let galley = ui
         .painter()
         .layout_no_wrap(title.clone(), font.clone(), palette.tab_fg);

@@ -422,7 +422,7 @@ impl FerriteApp {
     /// Launches a verified installer silently and closes Ferrite so the
     /// installer can replace the executable. Dirty documents block the action.
     pub(crate) fn install_downloaded_update(&mut self, installer: &Path) {
-        if self.tabs.iter().any(|tab| tab.editor.is_dirty()) {
+        if self.tabs.iter().any(|tab| tab.is_dirty()) {
             self.update.notice =
                 Some("有未保存的文档，请先保存全部文件，再点击“安装并重启”。".to_owned());
             return;

@@ -498,9 +498,16 @@ impl Tab {
         self.marks_revision = self.editor.revision();
     }
 
+    /// Whether the tab has unsaved changes (text editor or binary overlay).
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.binary
+            .as_ref()
+            .map_or_else(|| self.editor.is_dirty(), |binary| binary.is_dirty())
+    }
+
     /// Tab label with a dirty marker.
     pub(crate) fn title(&self) -> String {
-        if self.editor.is_dirty() {
+        if self.is_dirty() {
             format!("{} *", self.display_name)
         } else {
             self.display_name.clone()

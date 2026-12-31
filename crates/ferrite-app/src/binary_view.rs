@@ -1,17 +1,19 @@
-//! Read-only hexadecimal and binary (bit) view for non-text files.
+//! Hexadecimal and binary (bit) view for non-text files.
 //!
-//! Like UltraEdit's hex mode, arbitrary files can be inspected byte by byte
-//! without decoding them as text. The view is virtualised: only the bytes of
-//! the visible rows are read from the file, so opening a multi-gigabyte binary
-//! stays cheap. Editing is intentionally read-only; the file can be switched
-//! back to text mode from the View menu.
+//! Like UltraEdit's hex mode, arbitrary files can be inspected and patched
+//! byte by byte without decoding them as text. The view is virtualised: only
+//! the bytes of the visible rows are read from the file, so opening a
+//! multi-gigabyte binary stays cheap. Edits live in a sparse in-memory overlay
+//! (`offset -> byte`) and are written back with positioned writes on save, so
+//! memory use is proportional to the number of edited bytes, never file size.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, pos2, Align2, FontId, Key, Rect, Sense, Stroke};
+use eframe::egui::{self, pos2, Align2, Event, FontId, Key, Rect, Sense, Stroke};
 use ferrite_core::Editor;
 
 use crate::app::FerriteApp;
@@ -55,7 +57,14 @@ impl BinaryMode {
     }
 }
 
-/// Read-only byte buffer backing a hex/binary tab.
+/// Selected byte and, in Bits mode, the selected bit (`0` = LSB, `7` = MSB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinaryCursor {
+    offset: u64,
+    bit: Option<u8>,
+}
+
+/// Sparse edited-byte overlay over the file-backed byte buffer.
 #[derive(Debug)]
 pub(crate) struct BinaryView {
     /// File on disk this view is showing.
@@ -67,10 +76,18 @@ pub(crate) struct BinaryView {
     pub(crate) mode: BinaryMode,
     /// Index of the first visible row.
     pub(crate) scroll_row: u64,
+    /// Edited bytes that differ from the file on disk.
+    patches: BTreeMap<u64, u8>,
+    dirty: bool,
+    selected: Option<BinaryCursor>,
+    /// High nibble of the byte currently being typed in Hex mode.
+    pending_nibble: Option<(u64, u8)>,
 }
 
 impl BinaryView {
-    /// Opens `path` for read-only hexadecimal/binary inspection.
+    /// Opens `path` for hexadecimal/binary inspection and editing.
+    ///
+    /// The file is only read lazily; editing never loads the whole file.
     ///
     /// # Errors
     ///
@@ -84,10 +101,25 @@ impl BinaryView {
             len,
             mode,
             scroll_row: 0,
+            patches: BTreeMap::new(),
+            dirty: false,
+            selected: None,
+            pending_nibble: None,
         })
     }
 
+    /// Whether there are unsaved byte edits.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Number of bytes changed relative to the file on disk.
+    pub(crate) fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
     /// Reads up to `len` bytes starting at `offset`, stopping at end of file.
+    /// Edited bytes are overlaid so the visible rows always show pending edits.
     fn read_range(&self, offset: u64, len: usize) -> Vec<u8> {
         if len == 0 || offset >= self.len {
             return Vec::new();
@@ -107,7 +139,151 @@ impl BinaryView {
             }
         }
         buffer.truncate(filled);
+        if !self.patches.is_empty() && !buffer.is_empty() {
+            let end = offset.saturating_add(buffer.len() as u64);
+            for (&position, &value) in self.patches.range(offset..end) {
+                if let Some(slot) = position
+                    .checked_sub(offset)
+                    .and_then(|i| usize::try_from(i).ok())
+                {
+                    if let Some(byte) = buffer.get_mut(slot) {
+                        *byte = value;
+                    }
+                }
+            }
+        }
         buffer
+    }
+
+    /// Reads the current (possibly edited) value of one byte, or the on-disk
+    /// original when it is not patched.
+    fn byte_at(&self, offset: u64) -> Option<u8> {
+        if offset >= self.len {
+            return None;
+        }
+        if let Some(&value) = self.patches.get(&offset) {
+            return Some(value);
+        }
+        let mut buffer = [0u8; 1];
+        match read_at(&self.file, offset, &mut buffer) {
+            Ok(1) => Some(buffer[0]),
+            _ => None,
+        }
+    }
+
+    /// Records `value` at `offset`. Returns `true` when the edit changed the
+    /// byte relative to the previous overlay state.
+    fn set_byte(&mut self, offset: u64, value: u8) -> bool {
+        if offset >= self.len {
+            return false;
+        }
+        let previous = self.byte_at(offset);
+        if previous == Some(value) {
+            return false;
+        }
+        // Drop the patch when the value matches the original disk byte again,
+        // keeping the overlay minimal and the dirty flag accurate.
+        let mut original = [0u8; 1];
+        let disk_value = match read_at(&self.file, offset, &mut original) {
+            Ok(1) => Some(original[0]),
+            _ => None,
+        };
+        if disk_value == Some(value) {
+            self.patches.remove(&offset);
+        } else {
+            self.patches.insert(offset, value);
+        }
+        self.dirty = !self.patches.is_empty();
+        true
+    }
+
+    /// Applies one hexadecimal digit to the selected byte. The first digit
+    /// edits the high nibble and waits for the low nibble; the second finishes
+    /// the byte and advances to the next one.
+    fn type_hex_digit(&mut self, digit: u8) -> Option<String> {
+        let cursor = self.selected?;
+        let offset = cursor.offset;
+        let old = self.byte_at(offset)?;
+        if let Some((pending_offset, high)) = self.pending_nibble {
+            if pending_offset == offset {
+                let value = (high << 4) | digit;
+                if self.set_byte(offset, value) || self.byte_at(offset) == Some(value) {
+                    self.pending_nibble = None;
+                    if offset.saturating_add(1) < self.len {
+                        self.selected = Some(BinaryCursor {
+                            offset: offset + 1,
+                            bit: None,
+                        });
+                    }
+                }
+                return Some(format!(
+                    "偏移 0x{offset:08X} 已改为 0x{value:02X}（待保存 {} 字节）",
+                    self.patches.len()
+                ));
+            }
+        }
+        let value = (digit << 4) | (old & 0x0F);
+        self.set_byte(offset, value);
+        self.pending_nibble = Some((offset, digit));
+        Some(format!(
+            "偏移 0x{offset:08X} 高半字节改为 {digit:X}（继续输入低半字节）"
+        ))
+    }
+
+    /// Sets/clears the selected bit in Bits mode.
+    fn type_bit(&mut self, bit_value: u8) -> Option<String> {
+        let cursor = self.selected?;
+        let bit = cursor.bit?;
+        let offset = cursor.offset;
+        let old = self.byte_at(offset)?;
+        let mask = 1u8 << bit;
+        let value = if bit_value != 0 {
+            old | mask
+        } else {
+            old & !mask
+        };
+        if self.set_byte(offset, value) {
+            return Some(format!(
+                "偏移 0x{offset:08X} 第 {bit} 位设为 {bit_value}，当前字节 0x{value:02X}（待保存 {} 字节）",
+                self.patches.len()
+            ));
+        }
+        None
+    }
+
+    /// Writes all patched bytes back to disk using positioned writes. Only
+    /// modified ranges are touched; the rest of the file is left untouched.
+    fn save(&mut self) -> io::Result<usize> {
+        if self.patches.is_empty() {
+            self.dirty = false;
+            return Ok(0);
+        }
+        let count = self.patches.len();
+        let mut file = OpenOptions::new().write(true).open(&self.path)?;
+        let mut iter = self.patches.iter().peekable();
+        while let Some((&start, &first)) = iter.next() {
+            let mut buffer = vec![first];
+            let mut next_offset = start.saturating_add(1);
+            while let Some(&(&offset, &value)) = iter.peek() {
+                if offset == next_offset {
+                    buffer.push(value);
+                    next_offset = next_offset.saturating_add(1);
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            file.seek(SeekFrom::Start(start))?;
+            file.write_all(&buffer)?;
+        }
+        file.flush()?;
+        self.patches.clear();
+        self.dirty = false;
+        self.pending_nibble = None;
+        // Reopen the read handle so subsequent reads see the saved contents.
+        self.file = File::open(&self.path)?;
+        self.len = self.file.metadata()?.len();
+        Ok(count)
     }
 }
 
@@ -273,19 +449,35 @@ impl BinaryRowLayout {
         out
     }
 
-    /// Maps a character column within the row to the byte index under it.
-    fn byte_at_column(&self, column: isize) -> Option<usize> {
+    /// Maps a character column within the row to the byte index and, in Bits
+    /// mode on the bit area, the bit number (`0` = LSB, `7` = MSB).
+    fn cell_at_column(&self, column: isize) -> Option<(usize, Option<u8>)> {
         if column < 0 {
             return None;
         }
         let column = column as usize;
         if (self.ascii_start..self.ascii_start + self.cols).contains(&column) {
-            return Some(column - self.ascii_start);
+            return Some((column - self.ascii_start, None));
         }
-        (0..self.cols).find(|&c| {
+        (0..self.cols).find_map(|c| {
             let start = self.byte_start(c);
-            (start..start + self.byte_width).contains(&column)
+            if (start..start + self.byte_width).contains(&column) {
+                let bit = if self.mode == BinaryMode::Binary {
+                    Some((self.byte_width - 1 - (column - start)) as u8)
+                } else {
+                    None
+                };
+                Some((c, bit))
+            } else {
+                None
+            }
         })
+    }
+
+    /// Maps a character column within the row to the byte index under it.
+    #[cfg(test)]
+    fn byte_at_column(&self, column: isize) -> Option<usize> {
+        self.cell_at_column(column).map(|(byte, _)| byte)
     }
 }
 
@@ -317,7 +509,13 @@ impl FerriteApp {
         if let Some(binary) = self.tabs[index].binary.as_mut() {
             if binary.mode != mode {
                 binary.mode = mode;
-                self.status_message = format!("{}（只读）", mode.label());
+                binary.pending_nibble = None;
+                if mode == BinaryMode::Hex {
+                    if let Some(cursor) = binary.selected.as_mut() {
+                        cursor.bit = None;
+                    }
+                }
+                self.status_message = mode.label().to_owned();
             }
             return;
         }
@@ -341,10 +539,45 @@ impl FerriteApp {
                 tab.set_binary_view(view);
                 tab.disk_stamp = crate::tabs::FileStamp::read(&path);
                 tab.disk_missing = false;
-                self.status_message = format!("{}（只读）", mode.label());
+                self.status_message = mode.label().to_owned();
             }
             Err(err) => {
                 self.status_message = format!("打开二进制视图失败：{err}");
+            }
+        }
+    }
+
+    /// Saves pending byte edits in the binary tab `id`. Only changed ranges
+    /// are written, so this stays O(number of edits) even for huge files.
+    pub(crate) fn save_binary_tab(&mut self, id: u64) -> bool {
+        let Some(index) = self.tab_index(id) else {
+            return false;
+        };
+        let Some(path) = self.tabs[index]
+            .binary
+            .as_ref()
+            .map(|binary| binary.path.clone())
+        else {
+            return false;
+        };
+        let Some(binary) = self.tabs[index].binary.as_mut() else {
+            return false;
+        };
+        match binary.save() {
+            Ok(0) => {
+                self.status_message = "没有需要保存的修改".to_owned();
+                true
+            }
+            Ok(count) => {
+                let tab = &mut self.tabs[index];
+                tab.disk_stamp = crate::tabs::FileStamp::read(&path);
+                tab.disk_missing = false;
+                self.status_message = format!("已保存 {}（写入 {count} 字节修改）", path.display());
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("保存二进制文件失败：{err}");
+                false
             }
         }
     }
@@ -354,6 +587,15 @@ impl FerriteApp {
         let Some(index) = self.tabs.get(self.active).map(|_| self.active) else {
             return;
         };
+        if self.tabs[index]
+            .binary
+            .as_ref()
+            .is_some_and(BinaryView::is_dirty)
+        {
+            self.status_message =
+                "二进制视图有未保存修改，请先 Ctrl+S 保存或重新加载后再切换回文本视图".to_owned();
+            return;
+        }
         let Some(path) = self.tabs[index]
             .binary
             .as_ref()
@@ -422,7 +664,7 @@ impl FerriteApp {
         }
     }
 
-    /// Draws the read-only hex/binary view for the tab at `tab_index`.
+    /// Draws the editable hex/binary view for the tab at `tab_index`.
     pub(crate) fn show_binary_view_at(
         &mut self,
         ui: &mut egui::Ui,
@@ -436,8 +678,12 @@ impl FerriteApp {
         if rect.width() <= 2.0 || rect.height() <= 2.0 {
             return;
         }
-        let response = ui.interact(rect, view_id, Sense::hover());
+        let response = ui.interact(rect, view_id, Sense::click());
+        if response.clicked() {
+            response.request_focus();
+        }
         let hovered = response.hovered();
+        let focused = response.has_focus();
         let font_id = FontId::monospace(self.config.font_size.max(11.0));
         let (space_w, row_height) = ui.ctx().fonts(|fonts| {
             (
@@ -451,11 +697,11 @@ impl FerriteApp {
         let content_bottom = (rect.bottom() - footer_height).max(rows_top + row_height);
         let visible_rows = (((content_bottom - rows_top) / row_height).floor() as usize).max(1);
 
-        let mode = {
+        let (mode, len) = {
             let Some(binary) = self.tabs.get(tab_index).and_then(|tab| tab.binary.as_ref()) else {
                 return;
             };
-            binary.mode
+            (binary.mode, binary.len)
         };
         let cols = match mode {
             BinaryMode::Hex => {
@@ -473,7 +719,18 @@ impl FerriteApp {
                 }
             }
         };
-        let (len, total_rows) = {
+        let total_rows = if len == 0 {
+            0
+        } else {
+            len.div_ceil(cols as u64)
+        };
+        let max_scroll = total_rows.saturating_sub(visible_rows as u64);
+        let addr_digits = format!("{:X}", len.saturating_sub(1)).len().max(8);
+        let layout = BinaryRowLayout::new(mode, cols, addr_digits);
+        let text_left = rect.left() + 12.0;
+
+        let mut pending_status: Option<String> = None;
+        {
             let Some(binary) = self
                 .tabs
                 .get_mut(tab_index)
@@ -481,12 +738,6 @@ impl FerriteApp {
             else {
                 return;
             };
-            let total_rows = if binary.len == 0 {
-                0
-            } else {
-                binary.len.div_ceil(cols as u64)
-            };
-            let max_scroll = total_rows.saturating_sub(visible_rows as u64);
             if hovered {
                 let delta = ui.input(|input| input.smooth_scroll_delta.y);
                 if delta != 0.0 {
@@ -498,6 +749,8 @@ impl FerriteApp {
                     };
                     binary.scroll_row = next.min(max_scroll);
                 }
+            }
+            if hovered || focused {
                 let (page_down, page_up, home, end, down, up) = ui.input(|input| {
                     (
                         input.key_pressed(Key::PageDown),
@@ -529,17 +782,104 @@ impl FerriteApp {
                 }
                 binary.scroll_row = binary.scroll_row.min(max_scroll);
             }
-            (binary.len, total_rows)
-        };
-        let scroll_row = self
+
+            // Mouse click selects the byte (and bit, in Bits mode) under it.
+            if response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if rect.contains(pos) && pos.y >= rows_top && pos.y < content_bottom {
+                        let row_in_view = ((pos.y - rows_top) / row_height).floor() as u64;
+                        if let Some(row) = binary.scroll_row.checked_add(row_in_view) {
+                            let char_col = ((pos.x - text_left) / space_w).floor() as isize;
+                            if row < total_rows {
+                                if let Some((column, bit)) = layout.cell_at_column(char_col) {
+                                    if let Some(offset) = row
+                                        .checked_mul(cols as u64)
+                                        .and_then(|base| base.checked_add(column as u64))
+                                    {
+                                        if offset < binary.len {
+                                            let bit = if binary.mode == BinaryMode::Binary {
+                                                bit.or(Some(7))
+                                            } else {
+                                                None
+                                            };
+                                            binary.selected = Some(BinaryCursor { offset, bit });
+                                            binary.pending_nibble = None;
+                                            pending_status = Some(match bit {
+                                                Some(bit) => format!(
+                                                    "已选中偏移 0x{offset:08X} 第 {bit} 位（按 0/1 修改）"
+                                                ),
+                                                None => format!(
+                                                    "已选中偏移 0x{offset:08X}（输入 0-9/A-F 修改）"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Keyboard editing: Hex digits overwrite nibbles; 0/1 set bits.
+            if focused {
+                let plain = ui.input(|input| {
+                    !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt
+                });
+                let events = ui.input(|input| input.events.clone());
+                for event in events {
+                    match event {
+                        Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            ..
+                        } => {
+                            binary.pending_nibble = None;
+                        }
+                        Event::Text(text) if plain => {
+                            let mut chars = text.chars();
+                            let (Some(ch), None) = (chars.next(), chars.next()) else {
+                                continue;
+                            };
+                            if binary.mode == BinaryMode::Hex {
+                                if let Some(digit) = ch.to_digit(16) {
+                                    if binary.selected.is_none() {
+                                        pending_status =
+                                            Some("请先点击选中要修改的字节".to_owned());
+                                    } else {
+                                        pending_status = binary.type_hex_digit(digit as u8);
+                                    }
+                                }
+                            } else if ch == '0' || ch == '1' {
+                                if binary.selected.is_none() {
+                                    pending_status = Some("请先点击选中要修改的位".to_owned());
+                                } else {
+                                    pending_status = binary.type_bit(u8::from(ch == '1'));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(message) = pending_status {
+            self.status_message = message;
+        }
+
+        let (scroll_row, selected, dirty, patch_count) = self
             .tabs
             .get(tab_index)
             .and_then(|tab| tab.binary.as_ref())
-            .map(|binary| binary.scroll_row)
-            .unwrap_or(0);
-        let addr_digits = format!("{:X}", len.saturating_sub(1)).len().max(8);
-        let layout = BinaryRowLayout::new(mode, cols, addr_digits);
-        let text_left = rect.left() + 12.0;
+            .map(|binary| {
+                (
+                    binary.scroll_row,
+                    binary.selected,
+                    binary.is_dirty(),
+                    binary.patch_count(),
+                )
+            })
+            .unwrap_or((0, None, false, 0));
 
         // Header row.
         painter.text(
@@ -562,7 +902,7 @@ impl FerriteApp {
                 return None;
             }
             let char_col = ((pos.x - text_left) / space_w).floor() as isize;
-            let column = layout.byte_at_column(char_col)?;
+            let (column, _) = layout.cell_at_column(char_col)?;
             Some((row, column))
         });
 
@@ -597,6 +937,36 @@ impl FerriteApp {
                         hover_text = Some(describe_byte(offset + column as u64, bytes[column]));
                     }
                 }
+                if let Some(cursor) = selected {
+                    if cursor.offset >= offset
+                        && cursor.offset < offset.saturating_add(bytes.len() as u64)
+                    {
+                        let column = (cursor.offset - offset) as usize;
+                        let start = layout.byte_start(column) as f32;
+                        let (cell_x, cell_w) = match (layout.mode, cursor.bit) {
+                            (BinaryMode::Binary, Some(bit)) => {
+                                let bit_column =
+                                    layout.byte_width.saturating_sub(1) as u8 - bit.min(7);
+                                (text_left + (start + bit_column as f32) * space_w, space_w)
+                            }
+                            _ => (
+                                text_left + start * space_w,
+                                layout.byte_width as f32 * space_w,
+                            ),
+                        };
+                        let cursor_cell =
+                            Rect::from_min_size(pos2(cell_x, y), egui::vec2(cell_w, row_height));
+                        painter.rect_filled(cursor_cell, 2.0, palette.accent.gamma_multiply(0.35));
+                        let ascii_cell = Rect::from_min_size(
+                            pos2(
+                                text_left + (layout.ascii_start + column) as f32 * space_w,
+                                y,
+                            ),
+                            egui::vec2(space_w, row_height),
+                        );
+                        painter.rect_filled(ascii_cell, 2.0, palette.accent.gamma_multiply(0.25));
+                    }
+                }
                 painter.text(
                     pos2(text_left, y),
                     Align2::LEFT_TOP,
@@ -619,7 +989,7 @@ impl FerriteApp {
             );
         }
 
-        // Vertical scrollbar indicator (read-only, wheel/keys drive scrolling).
+        // Vertical scrollbar indicator (wheel/keys drive scrolling).
         if total_rows > visible_rows as u64 {
             let track = Rect::from_min_max(
                 pos2(rect.right() - 10.0, rows_top),
@@ -641,16 +1011,22 @@ impl FerriteApp {
             painter.rect_filled(thumb, 3.0, palette.line_number.gamma_multiply(0.7));
         }
 
-        // Footer: byte under the pointer, or usage hint.
+        // Footer: byte under the pointer, or editing hint and dirty state.
         painter.hline(
             rect.x_range(),
             content_bottom + 0.5,
             Stroke::new(1.0_f32, palette.separator),
         );
         let footer = hover_text.unwrap_or_else(|| {
+            let state = if dirty {
+                format!("● 有未保存修改（{patch_count} 字节）")
+            } else {
+                "无未保存修改".to_owned()
+            };
             format!(
-                "{} · 只读 · {} 字节 · 滚轮 / PageUp / PageDown / 方向键滚动 · 视图菜单可切换 Hex / Bits / 文本",
+                "{} · {} · {} 字节 · 点击选中：Hex 输入 0-9/A-F，Bits 点击位后按 0/1 · Ctrl+S 保存",
                 mode.label(),
+                state,
                 len
             )
         });
@@ -710,5 +1086,64 @@ mod tests {
         assert_eq!(BinaryMode::from_key("binary"), Some(BinaryMode::Binary));
         assert_eq!(BinaryMode::from_key("text"), None);
         assert_eq!(BinaryMode::Hex.key(), "hex");
+    }
+
+    #[test]
+    fn edits_are_sparse_overlaid_and_written_back() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-binary-view-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        std::fs::write(&path, [0x00, 0x01, 0x02, 0x80]).expect("write sample");
+        let mut view = BinaryView::open(&path, BinaryMode::Hex).expect("open view");
+        assert!(!view.is_dirty());
+
+        // Two hex digits overwrite one byte; selection advances afterwards.
+        view.selected = Some(BinaryCursor {
+            offset: 1,
+            bit: None,
+        });
+        view.type_hex_digit(0xA);
+        assert!(view.is_dirty());
+        assert_eq!(view.byte_at(1), Some(0xA1));
+        view.type_hex_digit(0xB);
+        assert_eq!(view.byte_at(1), Some(0xAB));
+        assert_eq!(
+            view.selected,
+            Some(BinaryCursor {
+                offset: 2,
+                bit: None,
+            })
+        );
+        assert_eq!(view.patch_count(), 1);
+        assert_eq!(view.read_range(0, 4), vec![0x00, 0xAB, 0x02, 0x80]);
+
+        // Bits mode clears bit 7 of byte 3 (0x80 -> 0x00).
+        view.selected = Some(BinaryCursor {
+            offset: 3,
+            bit: Some(7),
+        });
+        view.type_bit(0);
+        assert_eq!(view.byte_at(3), Some(0x00));
+        assert_eq!(view.patch_count(), 2);
+
+        assert_eq!(view.save().expect("save patches"), 2);
+        assert!(!view.is_dirty());
+        assert_eq!(view.patch_count(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0x00, 0xAB, 0x02, 0x00]);
+        assert_eq!(view.read_range(0, 4), vec![0x00, 0xAB, 0x02, 0x00]);
+
+        // Writing the original value back clears the overlay and dirty flag.
+        view.selected = Some(BinaryCursor {
+            offset: 1,
+            bit: None,
+        });
+        view.type_hex_digit(0xA);
+        view.type_hex_digit(0xB);
+        assert_eq!(view.patch_count(), 0);
+        assert!(!view.is_dirty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

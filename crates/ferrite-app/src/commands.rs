@@ -899,7 +899,7 @@ impl FerriteApp {
         let ids: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.editor.is_dirty())
+            .filter(|tab| !tab.is_dirty())
             .map(|tab| tab.id)
             .collect();
         if !ids.is_empty() {

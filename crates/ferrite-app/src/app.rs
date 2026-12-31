@@ -1599,7 +1599,7 @@ impl FerriteApp {
             let dirty = self
                 .tab_index(id)
                 .and_then(|index| self.tabs.get(index))
-                .is_some_and(|tab| tab.editor.is_dirty());
+                .is_some_and(|tab| tab.is_dirty());
             if dirty && self.save_tab(id, false) {
                 saved = saved.saturating_add(1);
             }
@@ -1618,6 +1618,11 @@ impl FerriteApp {
         };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if let Some(binary) = tab.binary.as_ref() {
+                if binary.is_dirty() {
+                    self.status_message =
+                        "有未保存的修改，请先保存（Ctrl+S）或放弃修改后再重新加载".to_owned();
+                    return;
+                }
                 let path = binary.path.clone();
                 let mode = binary.mode;
                 let scroll_row = binary.scroll_row;
@@ -1780,6 +1785,13 @@ impl FerriteApp {
         let mut candidate = None;
         for tab in &mut self.tabs {
             if tab.remote.is_some() {
+                continue;
+            }
+            if tab
+                .binary
+                .as_ref()
+                .is_some_and(crate::binary_view::BinaryView::is_dirty)
+            {
                 continue;
             }
             let Some(path) = tab.file_path().map(Path::to_path_buf) else {
@@ -2444,8 +2456,7 @@ impl FerriteApp {
             return false;
         };
         if self.tabs[index].binary.is_some() {
-            self.status_message = "十六进制/二进制视图为只读，不能直接保存".to_owned();
-            return false;
+            return self.save_binary_tab(id);
         }
         let remote_target = self.tabs[index].remote.clone();
         if let Some(target) = remote_target.as_ref() {
@@ -3228,11 +3239,9 @@ impl FerriteApp {
             .iter()
             .filter(|tab| {
                 tab.remote.is_none()
-                    && tab.editor.is_dirty()
+                    && tab.is_dirty()
                     && tab
-                        .editor
-                        .document()
-                        .path()
+                        .file_path()
                         .is_some_and(|tab_path| file_ops::is_within(tab_path, &folder))
             })
             .map(|tab| tab.display_name.clone())
@@ -3298,11 +3307,10 @@ impl FerriteApp {
     /// external rewrite.
     fn reload_path_if_open(&mut self, path: &Path) {
         let Some(index) = self.tabs.iter().position(|tab| {
-            !tab.editor.is_dirty()
+            tab.binary.is_none()
+                && !tab.is_dirty()
                 && tab
-                    .editor
-                    .document()
-                    .path()
+                    .file_path()
                     .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
         }) else {
             return;
@@ -3488,7 +3496,7 @@ impl FerriteApp {
                 }
                 continue;
             };
-            if self.tabs[index].editor.is_dirty() {
+            if self.tabs[index].is_dirty() {
                 self.confirm_tab = Some(id);
                 return;
             }
@@ -3680,7 +3688,7 @@ impl FerriteApp {
             }),
             "file.close_left" => self.active > 0,
             "file.close_right" => self.active.saturating_add(1) < self.tabs.len(),
-            "file.close_unchanged" => self.tabs.iter().any(|tab| !tab.editor.is_dirty()),
+            "file.close_unchanged" => self.tabs.iter().any(|tab| !tab.is_dirty()),
             "file.run" => self
                 .active_tab()
                 .is_some_and(|tab| tab.remote.is_none() && tab.binary.is_none()),
