@@ -264,7 +264,15 @@ impl FerriteApp {
             return;
         }
         let tab_id = tab.id;
-        let needs_save = tab.editor.is_dirty() || tab.editor.document().path().is_none();
+        let Some(file_path) = tab.file_path().map(Path::to_path_buf) else {
+            self.status_message = "没有可运行的文件".to_owned();
+            return;
+        };
+        if tab.binary.is_some() {
+            self.status_message = "十六进制/二进制视图为只读，不能作为脚本运行".to_owned();
+            return;
+        }
+        let needs_save = tab.editor.is_dirty();
         if needs_save {
             let previous_status = self.status_message.clone();
             if !self.save_tab(tab_id, false) {
@@ -277,15 +285,10 @@ impl FerriteApp {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
-        let Some(path) = self.tabs[index]
-            .editor
-            .document()
-            .path()
+        let path = self.tabs[index]
+            .file_path()
             .map(Path::to_path_buf)
-        else {
-            self.status_message = "文件尚未保存，无法运行".to_owned();
-            return;
-        };
+            .unwrap_or(file_path);
         let language_id = self.tabs[index].language_id.clone();
         let name = self.tabs[index].display_name.clone();
         let Some(kind) = detect_run_kind(&path, Some(&language_id)) else {

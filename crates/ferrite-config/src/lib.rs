@@ -205,6 +205,9 @@ pub struct SessionTab {
     /// SSH origin when [`Self::path`] points at a local cache buffer of a
     /// remote file rather than a plain local file.
     pub remote: Option<RemoteLocation>,
+    /// Special view mode for non-text tabs (`"hex"` or `"binary"`), or `None`
+    /// for the normal text editor.
+    pub view_mode: Option<String>,
 }
 
 /// Complete session snapshot persisted to `<config_dir>/session.json`.
@@ -1004,6 +1007,7 @@ mod tests {
                         user: "root".to_owned(),
                         path: "/etc/hosts".to_owned(),
                     }),
+                    view_mode: None,
                 },
                 SessionTab {
                     path: None,

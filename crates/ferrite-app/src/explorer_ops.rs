@@ -332,7 +332,7 @@ impl FerriteApp {
             if tab.remote.is_some() {
                 continue;
             }
-            let Some(tab_path) = tab.editor.document().path() else {
+            let Some(tab_path) = tab.file_path() else {
                 continue;
             };
             if file_ops::is_within(tab_path, path) {
@@ -444,7 +444,7 @@ impl FerriteApp {
             if tab.remote.is_some() {
                 continue;
             }
-            let Some(tab_path) = tab.editor.document().path() else {
+            let Some(tab_path) = tab.file_path() else {
                 continue;
             };
             if file_ops::same_path(tab_path, old) || (is_dir && file_ops::is_within(tab_path, old))

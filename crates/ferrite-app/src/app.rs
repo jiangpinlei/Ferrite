@@ -890,9 +890,7 @@ impl FerriteApp {
     /// Opens `path` in a new tab, or activates the existing tab.
     pub(crate) fn open_file(&mut self, path: &Path) {
         if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.editor
-                .document()
-                .path()
+            tab.file_path()
                 .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
         }) {
             self.active = index;
@@ -904,12 +902,22 @@ impl FerriteApp {
                 self.active = self.tabs.len().saturating_sub(1);
                 self.config.remember_recent(path);
                 self.note_tab_switch();
-                let language_name = self
-                    .active_tab()
-                    .and_then(|tab| self.registry.find(&tab.language_id))
-                    .map(|language| language.name().to_owned())
-                    .unwrap_or_else(|| "纯文本".to_owned());
-                self.status_message = format!("已打开 {} · {language_name}", path.display());
+                let binary_mode = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|tab| tab.binary.as_ref())
+                    .map(|binary| binary.mode.label());
+                if let Some(mode_label) = binary_mode {
+                    self.status_message =
+                        format!("已打开 {} · {mode_label}（只读）", path.display());
+                } else {
+                    let language_name = self
+                        .active_tab()
+                        .and_then(|tab| self.registry.find(&tab.language_id))
+                        .map(|language| language.name().to_owned())
+                        .unwrap_or_else(|| "纯文本".to_owned());
+                    self.status_message = format!("已打开 {} · {language_name}", path.display());
+                }
                 self.focus_editor = true;
             }
             Err(err) => {
@@ -926,10 +934,10 @@ impl FerriteApp {
             // Opening may have failed (deleted/unreadable file); only apply
             // the result range when the active tab really is that file.
             let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| {
-                tab.editor
-                    .document()
-                    .path()
-                    .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+                tab.binary.is_none()
+                    && tab
+                        .file_path()
+                        .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
             }) else {
                 return;
             };
@@ -952,12 +960,16 @@ impl FerriteApp {
     /// configuration; used when restoring a session at startup.
     fn open_file_quiet(&mut self, path: &Path) -> ferrite_core::Result<()> {
         if self.tabs.iter().any(|tab| {
-            tab.editor
-                .document()
-                .path()
+            tab.file_path()
                 .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
         }) {
             return Ok(());
+        }
+        // Unsupported/binary content (NUL bytes, control bytes, compressed or
+        // executable formats) opens in the read-only hex view instead of being
+        // decoded into mojibake. Text files keep the normal editor path.
+        if crate::binary_view::looks_binary_file(path) {
+            return self.open_binary_quiet(path, crate::binary_view::BinaryMode::Hex);
         }
         let mut editor = Editor::open_with_threshold(path, self.config.large_file_threshold_bytes)?;
         let language_id = self.detect_language(path);
@@ -973,6 +985,33 @@ impl FerriteApp {
             .unwrap_or_else(|| path.display().to_string());
         let id = self.next_tab_id();
         let mut tab = Tab::new(id, editor, name, language_id);
+        tab.disk_stamp = FileStamp::read(path);
+        self.tabs.push(tab);
+        Ok(())
+    }
+
+    /// Opens `path` in read-only hexadecimal/binary view without touching the
+    /// status message or configuration.
+    fn open_binary_quiet(
+        &mut self,
+        path: &Path,
+        mode: crate::binary_view::BinaryMode,
+    ) -> ferrite_core::Result<()> {
+        if self.tabs.iter().any(|tab| {
+            tab.file_path()
+                .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
+        }) {
+            return Ok(());
+        }
+        let view = crate::binary_view::BinaryView::open(path, mode)
+            .map_err(ferrite_core::FerriteError::Io)?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let id = self.next_tab_id();
+        let mut tab = Tab::new(id, Editor::new(), name, "binary");
+        tab.set_binary_view(view);
         tab.disk_stamp = FileStamp::read(path);
         self.tabs.push(tab);
         Ok(())
@@ -1018,14 +1057,20 @@ impl FerriteApp {
             if !restored_from_backup {
                 if let Some(path) = entry_path.filter(|path| path.is_file()) {
                     let before = self.tabs.len();
-                    if self.open_file_quiet(path).is_ok() {
+                    let stored_binary = entry
+                        .view_mode
+                        .as_deref()
+                        .and_then(crate::binary_view::BinaryMode::from_key);
+                    let opened = match stored_binary {
+                        Some(mode) => self.open_binary_quiet(path, mode),
+                        None => self.open_file_quiet(path),
+                    };
+                    if opened.is_ok() {
                         let index = if self.tabs.len() > before {
                             Some(self.tabs.len() - 1)
                         } else {
                             self.tabs.iter().position(|tab| {
-                                tab.editor
-                                    .document()
-                                    .path()
+                                tab.file_path()
                                     .is_some_and(|tab_path| file_ops::same_path(tab_path, path))
                             })
                         };
@@ -1044,6 +1089,9 @@ impl FerriteApp {
                                 );
                             }
                             restore_view_state(tab, entry);
+                            if let Some(binary) = tab.binary.as_mut() {
+                                binary.scroll_row = entry.scroll_line as u64;
+                            }
                         }
                         continue;
                     }
@@ -1172,7 +1220,7 @@ impl FerriteApp {
         let mut paths = Vec::new();
         let mut active_path: Option<PathBuf> = None;
         for (index, tab) in self.tabs.iter().enumerate() {
-            if let Some(path) = tab.editor.document().path() {
+            if let Some(path) = tab.file_path() {
                 paths.push(path.to_path_buf());
                 if index == self.active {
                     active_path = Some(path.to_path_buf());
@@ -1192,15 +1240,24 @@ impl FerriteApp {
                 .map(|tab| {
                     let dirty = tab.editor.is_dirty();
                     SessionTab {
-                        path: tab.editor.document().path().map(Path::to_path_buf),
+                        path: tab.file_path().map(Path::to_path_buf),
                         title: tab.display_name.clone(),
                         backup: dirty.then(|| backup_file_name(tab)),
                         dirty,
                         caret: tab.editor.caret(),
-                        scroll_line: tab.scroll_line,
+                        scroll_line: match tab.binary.as_ref() {
+                            Some(binary) => {
+                                usize::try_from(binary.scroll_row).unwrap_or(usize::MAX)
+                            }
+                            None => tab.scroll_line,
+                        },
                         language: Some(tab.language_id.clone()),
                         line_ending: Some(tab.editor.document().line_ending().as_str().to_owned()),
                         remote: tab.remote.clone(),
+                        view_mode: tab
+                            .binary
+                            .as_ref()
+                            .map(|binary| binary.mode.key().to_owned()),
                     }
                 })
                 .collect(),
@@ -1359,7 +1416,8 @@ impl FerriteApp {
     pub(crate) fn auto_detect_language(&mut self) {
         let detected = self
             .active_tab()
-            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+            .filter(|tab| tab.binary.is_none())
+            .and_then(|tab| tab.file_path().map(Path::to_path_buf))
             .map(|path| self.detect_language(&path));
         if let Some(language_id) = detected {
             self.set_active_language(&language_id);
@@ -1374,7 +1432,7 @@ impl FerriteApp {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        if tab.language_id == language_id {
+        if tab.binary.is_some() || tab.language_id == language_id {
             return;
         }
         tab.language_id = language_id.to_owned();
@@ -1415,7 +1473,7 @@ impl FerriteApp {
                     scroll_x: tab.scroll_x,
                 })
             } else {
-                tab.editor.document().path().map(|path| ClosedTab {
+                tab.file_path().map(|path| ClosedTab {
                     path: Some(path.to_path_buf()),
                     remote: None,
                     caret: tab.editor.caret(),
@@ -1558,16 +1616,32 @@ impl FerriteApp {
         let Some(index) = self.tabs.get(self.active).map(|_| self.active) else {
             return;
         };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(binary) = tab.binary.as_ref() {
+                let path = binary.path.clone();
+                let mode = binary.mode;
+                let scroll_row = binary.scroll_row;
+                match crate::binary_view::BinaryView::open(&path, mode) {
+                    Ok(mut view) => {
+                        view.scroll_row = scroll_row;
+                        let tab = &mut self.tabs[self.active];
+                        tab.set_binary_view(view);
+                        tab.disk_stamp = FileStamp::read(&path);
+                        tab.disk_missing = false;
+                        self.status_message = format!("已重新加载 {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status_message = format!("重新加载失败：{err}");
+                    }
+                }
+                return;
+            }
+        }
         if self.tabs[index].editor.is_dirty() {
             self.status_message = "文件有未保存的更改，已取消重新加载".to_owned();
             return;
         }
-        let Some(path) = self.tabs[index]
-            .editor
-            .document()
-            .path()
-            .map(Path::to_path_buf)
-        else {
+        let Some(path) = self.tabs[index].file_path().map(Path::to_path_buf) else {
             self.status_message = "当前标签页尚未保存到磁盘".to_owned();
             return;
         };
@@ -1663,11 +1737,14 @@ impl FerriteApp {
         }
         self.open_file(&path);
         if let Some(tab) = self.tabs.iter_mut().find(|tab| {
-            tab.editor
-                .document()
-                .path()
+            tab.file_path()
                 .is_some_and(|tab_path| file_ops::same_path(tab_path, path.as_path()))
         }) {
+            if let Some(binary) = tab.binary.as_mut() {
+                binary.scroll_row = closed.scroll_line as u64;
+                self.status_message = format!("已重新打开 {}", path.display());
+                return;
+            }
             let len = tab.editor.document().len();
             let mut caret = closed.caret.min(len);
             while caret > 0 && !tab.editor.document().is_char_boundary(caret) {
@@ -1705,7 +1782,7 @@ impl FerriteApp {
             if tab.remote.is_some() {
                 continue;
             }
-            let Some(path) = tab.editor.document().path().map(Path::to_path_buf) else {
+            let Some(path) = tab.file_path().map(Path::to_path_buf) else {
                 continue;
             };
             let stamp = FileStamp::read(&path);
@@ -2271,7 +2348,7 @@ impl FerriteApp {
                     self.tabs
                         .iter()
                         .position(|tab| {
-                            tab.editor.document().path().is_some_and(|tab_path| {
+                            tab.file_path().is_some_and(|tab_path| {
                                 file_ops::same_path(tab_path, cache.as_path())
                             })
                         })
@@ -2366,6 +2443,10 @@ impl FerriteApp {
         let Some(index) = self.tab_index(id) else {
             return false;
         };
+        if self.tabs[index].binary.is_some() {
+            self.status_message = "十六进制/二进制视图为只读，不能直接保存".to_owned();
+            return false;
+        }
         let remote_target = self.tabs[index].remote.clone();
         if let Some(target) = remote_target.as_ref() {
             if force_dialog {
@@ -2733,7 +2814,7 @@ impl FerriteApp {
         }
         let folder = self.workspace.folder().map(Path::to_path_buf).or_else(|| {
             self.active_tab()
-                .and_then(|tab| tab.editor.document().path())
+                .and_then(|tab| tab.file_path())
                 .and_then(|path| path.parent())
                 .map(Path::to_path_buf)
         });
@@ -2960,6 +3041,10 @@ impl FerriteApp {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if tab.binary.is_some() {
+            self.status_message = "十六进制/二进制视图为只读，不能设置编码".to_owned();
+            return;
+        }
         if tab.editor.document().encoding() == encoding {
             return;
         }
@@ -2972,6 +3057,10 @@ impl FerriteApp {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if tab.binary.is_some() {
+            self.status_message = "十六进制/二进制视图为只读，不能设置换行符".to_owned();
+            return;
+        }
         if tab.editor.document().line_ending() == line_ending {
             return;
         }
@@ -3592,14 +3681,13 @@ impl FerriteApp {
             "file.close_left" => self.active > 0,
             "file.close_right" => self.active.saturating_add(1) < self.tabs.len(),
             "file.close_unchanged" => self.tabs.iter().any(|tab| !tab.editor.is_dirty()),
-            "file.run" => self.active_tab().is_some_and(|tab| tab.remote.is_none()),
+            "file.run" => self
+                .active_tab()
+                .is_some_and(|tab| tab.remote.is_none() && tab.binary.is_none()),
             "file.open_containing_folder"
             | "edit.copy_path"
             | "edit.copy_filename"
-            | "edit.copy_directory" => self
-                .active_tab()
-                .and_then(|tab| tab.editor.document().path())
-                .is_some(),
+            | "edit.copy_directory" => self.active_tab().and_then(|tab| tab.file_path()).is_some(),
             // Commands that do not need an open document.
             "file.new"
             | "file.open"
@@ -3769,7 +3857,7 @@ impl PluginContext for FerriteApp {
 
     fn active_path(&self) -> Option<PathBuf> {
         self.active_tab()
-            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+            .and_then(|tab| tab.file_path().map(Path::to_path_buf))
     }
 
     fn active_line(&self) -> Option<usize> {
@@ -3929,7 +4017,7 @@ fn untitled_title_from_backup_name(name: &str) -> Option<String> {
 }
 
 fn backup_file_name(tab: &Tab) -> String {
-    let key = match tab.editor.document().path() {
+    let key = match tab.file_path() {
         Some(path) => format!("path:{}", path.to_string_lossy()),
         None => format!("untitled:{}", tab.display_name),
     };

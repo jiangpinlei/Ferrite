@@ -912,7 +912,7 @@ impl FerriteApp {
     fn copy_active_path(&mut self, kind: &str) {
         let Some(path) = self
             .active_tab()
-            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+            .and_then(|tab| tab.file_path().map(Path::to_path_buf))
         else {
             self.status_message = "当前标签页尚未保存，无法复制路径".to_owned();
             return;
@@ -947,7 +947,7 @@ impl FerriteApp {
     pub(crate) fn cmd_open_containing_folder(&mut self) {
         let Some(path) = self
             .active_tab()
-            .and_then(|tab| tab.editor.document().path().map(Path::to_path_buf))
+            .and_then(|tab| tab.file_path().map(Path::to_path_buf))
         else {
             self.status_message = "当前标签页尚未保存，无法打开所在文件夹".to_owned();
             return;

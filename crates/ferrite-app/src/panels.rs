@@ -595,6 +595,38 @@ impl FerriteApp {
             );
             menu_toggle(ui, self, "view.split_toggle", self.split_view.is_some());
             ui.separator();
+            let palette = self.palette;
+            let binary_tab = self.active_tab().is_some_and(|tab| tab.binary.is_some());
+            if menu_action(
+                ui,
+                &palette,
+                Some(Icon::File),
+                "十六进制视图 (Hex)",
+                !binary_tab,
+            )
+            .clicked()
+            {
+                ui.close_menu();
+                self.switch_active_to_binary_mode(crate::binary_view::BinaryMode::Hex);
+            }
+            if menu_action(
+                ui,
+                &palette,
+                Some(Icon::File),
+                "二进制视图 (Bits)",
+                !binary_tab,
+            )
+            .clicked()
+            {
+                ui.close_menu();
+                self.switch_active_to_binary_mode(crate::binary_view::BinaryMode::Binary);
+            }
+            if menu_action(ui, &palette, Some(Icon::Info), "切换回文本视图", binary_tab).clicked()
+            {
+                ui.close_menu();
+                self.switch_active_to_text_mode();
+            }
+            ui.separator();
             menu_command(ui, self, "view.zoom_in");
             menu_command(ui, self, "view.zoom_out");
             menu_command(ui, self, "view.zoom_reset");
@@ -608,13 +640,13 @@ impl FerriteApp {
         ui.menu_button("编码", |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let palette = self.palette;
-            let has_tab = self.active_tab().is_some();
+            let has_tab = self.active_tab().is_some_and(|tab| tab.binary.is_none());
             let (current_encoding, current_eol) = match self.active_tab() {
-                Some(tab) => (
+                Some(tab) if tab.binary.is_none() => (
                     Some(tab.editor.document().encoding()),
                     Some(tab.editor.document().line_ending()),
                 ),
-                None => (None, None),
+                _ => (None, None),
             };
             for encoding in ENCODINGS {
                 let selected = current_encoding == Some(encoding);
@@ -640,6 +672,19 @@ impl FerriteApp {
                     ui.close_menu();
                     self.set_active_line_ending(line_ending);
                 }
+            }
+            ui.separator();
+            if menu_action(
+                ui,
+                &palette,
+                Some(Icon::Delete),
+                "删除所有回车符 \\r（CRLF → LF）",
+                has_tab,
+            )
+            .clicked()
+            {
+                ui.close_menu();
+                self.remove_carriage_returns();
             }
         });
     }
@@ -801,7 +846,7 @@ impl FerriteApp {
                                         .auto_shrink([true, true])
                                         .show(ui, |ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
-                                            let has_path = tab.editor.document().path().is_some();
+                                            let has_path = tab.file_path().is_some();
                                             let mut menu = ContextMenuBuilder::new(
                                                 ui,
                                                 &palette,
@@ -1264,6 +1309,41 @@ impl FerriteApp {
                         );
                         return;
                     };
+                    if let Some(binary) = tab.binary.as_ref() {
+                        let display_name = tab.display_name.clone();
+                        let mode_label = binary.mode.label();
+                        let byte_len = binary.len;
+                        let location = binary
+                            .path
+                            .display()
+                            .to_string();
+                        let status_message = self.status_message.clone();
+                        status_label(ui, &display_name, palette.fg, STATUS_FONT_SIZE)
+                            .on_hover_text(location);
+                        status_label(ui, mode_label, palette.accent, STATUS_FONT_SIZE);
+                        status_label(ui, "只读", palette.token_color(ferrite_syntax::TokenKind::Constant), STATUS_FONT_SIZE);
+                        status_label(
+                            ui,
+                            &format!("{byte_len} 字节"),
+                            palette.tab_inactive_fg,
+                            STATUS_FONT_SIZE,
+                        );
+                        if !status_message.is_empty() {
+                            status_separator(ui, &palette);
+                            let width = (ui.available_width() - 200.0).max(80.0);
+                            let response = ui.add_sized(
+                                [width, 16.0],
+                                egui::Label::new(
+                                    RichText::new(status_message.clone())
+                                        .size(STATUS_FONT_SIZE)
+                                        .color(palette.tab_inactive_fg),
+                                )
+                                .truncate(),
+                            );
+                            response.on_hover_text(status_message);
+                        }
+                        return;
+                    }
                     let document = tab.editor.document();
                     let current_encoding = document.encoding();
                     let current_eol = document.line_ending();

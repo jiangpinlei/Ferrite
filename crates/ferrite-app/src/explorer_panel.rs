@@ -387,10 +387,8 @@ impl FerriteApp {
         let can_paste = matches!(&self.explorer_clipboard, Some(clip) if matches!(clip.source, ClipboardSource::Local(_)));
         for entry in entries {
             let expanded = entry.is_dir && self.workspace.is_expanded(&entry.path);
-            let active = self
-                .active_tab()
-                .and_then(|tab| tab.editor.document().path())
-                == Some(entry.path.as_path());
+            let active =
+                self.active_tab().and_then(|tab| tab.file_path()) == Some(entry.path.as_path());
             let selected = self.explorer_selected.as_deref() == Some(entry.path.as_path());
             let response =
                 explorer_tree_row(ui, palette, &entry, depth, expanded, selected, active);
@@ -528,7 +526,7 @@ fn show_workspace_tree(
                     let selected = app.explorer_selected.as_deref() == Some(entry.path.as_path());
                     let active = app
                         .active_tab()
-                        .and_then(|tab| tab.editor.document().path())
+                        .and_then(|tab| tab.file_path())
                         == Some(entry.path.as_path());
                     let response =
                         explorer_tree_row(ui, palette, &entry, 1, false, selected, active);
@@ -654,10 +652,7 @@ fn show_result_group(
     action: &mut Option<ExplorerAction>,
 ) {
     let collapsed = app.explorer_search.collapsed_files.contains(path);
-    let active = app
-        .active_tab()
-        .and_then(|tab| tab.editor.document().path())
-        == Some(path);
+    let active = app.active_tab().and_then(|tab| tab.file_path()) == Some(path);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 43.0), Sense::click());
     if response.hovered() {
@@ -851,10 +846,7 @@ fn show_name_result(
     action: &mut Option<ExplorerAction>,
 ) {
     let selected = app.explorer_selected.as_deref() == Some(path);
-    let active = app
-        .active_tab()
-        .and_then(|tab| tab.editor.document().path())
-        == Some(path);
+    let active = app.active_tab().and_then(|tab| tab.file_path()) == Some(path);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
     if selected {

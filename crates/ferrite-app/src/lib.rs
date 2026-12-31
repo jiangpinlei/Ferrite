@@ -9,6 +9,7 @@
 
 mod app;
 mod associations;
+mod binary_view;
 mod column;
 mod commands;
 mod diff;

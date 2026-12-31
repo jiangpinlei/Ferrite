@@ -1025,6 +1025,14 @@ impl FerriteApp {
 
     /// Draws and drives one editor pane for the tab at `tab_index`.
     fn show_editor_view_at(&mut self, ui: &mut egui::Ui, tab_index: usize, view_id: egui::Id) {
+        if self
+            .tabs
+            .get(tab_index)
+            .is_some_and(|tab| tab.binary.is_some())
+        {
+            self.show_binary_view_at(ui, tab_index, view_id);
+            return;
+        }
         let palette = self.palette;
         let tab_width = self.config.tab_width.max(1);
         let show_line_numbers = self.config.show_line_numbers;

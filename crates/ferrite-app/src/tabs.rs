@@ -13,6 +13,7 @@ use ferrite_config::RemoteLocation;
 use ferrite_core::{find_all, Document, Editor, SearchOptions};
 use ferrite_syntax::{lex_line, Language, LexerState};
 
+use crate::binary_view::BinaryView;
 use crate::column::ColumnSelection;
 use crate::folding::{FoldRegion, FoldingState};
 use crate::text::{build_display_line, DisplayLine};
@@ -292,6 +293,8 @@ pub(crate) struct Tab {
     pub(crate) display_name: String,
     /// Editing state, undo history and document.
     pub(crate) editor: Editor,
+    /// Read-only hexadecimal/binary view when this tab shows a non-text file.
+    pub(crate) binary: Option<BinaryView>,
     /// SSH origin when this tab is a cached remote file rather than a plain
     /// local file; saves upload the buffer back to this location.
     pub(crate) remote: Option<RemoteLocation>,
@@ -354,6 +357,7 @@ impl Tab {
             id,
             display_name: display_name.into(),
             editor,
+            binary: None,
             remote: None,
             language_id: language_id.into(),
             scroll_line: 0,
@@ -376,6 +380,58 @@ impl Tab {
             smart_highlight_key: None,
             smart_highlight_ranges: Vec::new(),
         }
+    }
+
+    /// Returns the backing file path, whether the tab is in text or
+    /// hexadecimal/binary view.
+    pub(crate) fn file_path(&self) -> Option<&std::path::Path> {
+        match &self.binary {
+            Some(binary) => Some(binary.path.as_path()),
+            None => self.editor.document().path(),
+        }
+    }
+
+    /// Enters hexadecimal/binary view, discarding the now-hidden text editor
+    /// state only for clean documents (the caller checks dirty state first).
+    pub(crate) fn set_binary_view(&mut self, view: BinaryView) {
+        self.binary = Some(view);
+        self.editor = Editor::new();
+        self.reset_highlight();
+        self.folding = FoldingState::default();
+        self.bookmarks.clear();
+        self.clear_marks();
+        self.column = None;
+        self.scroll_line = 0;
+        self.scroll_frac = 0.0;
+        self.scroll_x = 0.0;
+        self.reveal_caret = false;
+        self.content_width = 0.0;
+        self.seen_revision = self.editor.revision();
+        self.seen_line_count = self.editor.document().line_count();
+        self.smart_highlight_key = None;
+        self.smart_highlight_ranges.clear();
+        self.pending_clipboard = None;
+    }
+
+    /// Leaves hexadecimal/binary view and installs a freshly opened editor.
+    pub(crate) fn clear_binary_view(&mut self, editor: Editor) {
+        self.binary = None;
+        self.editor = editor;
+        self.reset_highlight();
+        self.folding = FoldingState::default();
+        self.bookmarks.clear();
+        self.clear_marks();
+        self.column = None;
+        self.scroll_line = 0;
+        self.scroll_frac = 0.0;
+        self.scroll_x = 0.0;
+        self.reveal_caret = false;
+        self.content_width = 0.0;
+        self.seen_revision = self.editor.revision();
+        self.seen_line_count = self.editor.document().line_count();
+        self.smart_highlight_key = None;
+        self.smart_highlight_ranges.clear();
+        self.pending_clipboard = None;
     }
 
     /// Recomputes the "smart highlighter" ranges for the currently selected

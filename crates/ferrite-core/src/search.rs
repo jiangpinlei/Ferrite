@@ -1046,6 +1046,31 @@ mod tests {
     }
 
     #[test]
+    fn extended_mode_replaces_only_carriage_return_in_crlf() {
+        let mut editor = Editor::from_text("a\r\nb\r\nc\r\n");
+        let options = SearchOptions {
+            case_sensitive: true,
+            extended: true,
+            ..SearchOptions::default()
+        };
+        let matches = find_all(editor.document(), r"\r", &options).expect("find CR");
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].range(), 1..2);
+        let report = replace_all(&mut editor, r"\r", "", &options).expect("replace CR");
+        assert_eq!(report.replaced, 3);
+        assert_eq!(editor.document().text().expect("text"), "a\nb\nc\n");
+        // CRLF is two characters: replacing the pair works as a single match.
+        let mut pair = Editor::from_text("a\r\nb");
+        let report = replace_all(&mut pair, r"\r\n", r"\n", &options).expect("replace CRLF");
+        assert_eq!(report.replaced, 1);
+        assert_eq!(pair.document().text().expect("text"), "a\nb");
+        // Replacing LF alone leaves the preceding CR untouched.
+        let mut lf = Editor::from_text("a\r\nb");
+        replace_all(&mut lf, r"\n", "|", &options).expect("replace LF");
+        assert_eq!(lf.document().text().expect("text"), "a\r|b");
+    }
+
+    #[test]
     fn normal_mode_replacement_stays_literal() {
         let mut editor = Editor::from_text("x");
         let options = SearchOptions {
