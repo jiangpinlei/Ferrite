@@ -39,6 +39,31 @@ impl DisplayLine {
     }
 }
 
+/// Approximate terminal cell width of one character: East Asian wide and
+/// fullwidth forms occupy two columns, everything else occupies one.
+fn char_cell_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
 /// Returns the largest character boundary not exceeding `limit`.
 pub(crate) fn truncate_point(text: &str, limit: usize) -> usize {
     if text.len() <= limit {
@@ -120,7 +145,7 @@ pub(crate) fn build_display_line(
             col += 1;
         } else {
             display.push(ch);
-            col += 1;
+            col += char_cell_width(ch);
         }
     }
     boundary.push((truncated_at, display.len()));
@@ -193,7 +218,7 @@ pub(crate) fn orig_to_display(line: &DisplayLine, orig_byte: usize, tab_width: u
             } else {
                 disp += ch.len_utf8();
             }
-            col += 1;
+            col += char_cell_width(ch);
         }
     }
     disp.min(line.display.len())
@@ -230,7 +255,7 @@ pub(crate) fn display_to_orig(line: &DisplayLine, display_byte: usize, tab_width
         } else if ch == ' ' && line.whitespace {
             ('·'.len_utf8(), 1)
         } else {
-            (ch.len_utf8(), 1)
+            (ch.len_utf8(), char_cell_width(ch))
         };
         if display_byte <= disp {
             return idx;
@@ -250,6 +275,10 @@ pub(crate) fn display_to_orig(line: &DisplayLine, display_byte: usize, tab_width
 }
 
 /// Computes the horizontal advance of `display[..byte]` using `measure`.
+///
+/// Retained as a reference implementation and tested against hand-computed
+/// coordinates; the view measures caret positions through shaped galleys.
+#[cfg(test)]
 pub(crate) fn x_at_display_byte(
     display: &str,
     byte: usize,
@@ -398,6 +427,16 @@ mod tests {
         assert_eq!(orig_to_display(&line, 3, 4), 6);
         assert_eq!(orig_to_display(&line, 4, 4), 8);
         assert_eq!(orig_to_display(&line, text.len(), 4), line.display.len());
+    }
+
+    #[test]
+    fn tabs_after_wide_chars_align_to_visual_columns() {
+        // "你" occupies two terminal cells, so the next tab stop is column 4
+        // and needs two spaces rather than three.
+        let line = build_display_line("你\tx", &[], 4, false);
+        assert_eq!(line.display, "你  x");
+        assert_eq!(orig_to_display(&line, 3, 4), 3);
+        assert_eq!(display_to_orig(&line, 5, 4), 4);
     }
 
     #[test]

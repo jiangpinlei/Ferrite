@@ -57,6 +57,18 @@ const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 /// Vertical inset of the thumb from the top and bottom of the editor.
 const SCROLLBAR_MARGIN: f32 = 2.0;
+/// Height of the horizontal scrollbar strip along the bottom of the editor.
+const HSCROLLBAR_HEIGHT: f32 = 12.0;
+/// Thickness of the horizontal scrollbar thumb, centred vertically.
+const HSCROLLBAR_THUMB_HEIGHT: f32 = 6.0;
+/// Minimum thumb length so it stays grabbable on very wide lines.
+const HSCROLLBAR_MIN_THUMB: f32 = 24.0;
+/// Distance from the viewport edge at which a selection drag starts scrolling.
+const DRAG_SCROLL_MARGIN: f32 = 24.0;
+/// Fastest horizontal auto-scroll speed while dragging, in points per frame.
+const DRAG_SCROLL_MAX_X: f32 = 24.0;
+/// Fastest vertical auto-scroll speed while dragging, in points per frame.
+const DRAG_SCROLL_MAX_Y: f32 = 20.0;
 
 /// Resolved layout of the vertical scrollbar for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +91,95 @@ impl ScrollbarGeometry {
     fn travel(&self) -> f32 {
         (self.inner_bottom - self.inner_top - self.thumb.height()).max(0.0)
     }
+}
+
+/// Resolved layout of the horizontal scrollbar for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HorizontalScrollbarGeometry {
+    /// Interaction strip along the bottom of the text area.
+    track: Rect,
+    /// Draggable thumb inside the track.
+    thumb: Rect,
+    /// Left of the thumb's travel range.
+    inner_left: f32,
+    /// Right of the thumb's travel range.
+    inner_right: f32,
+    /// Largest valid horizontal scroll offset in points.
+    max_offset: f32,
+}
+
+impl HorizontalScrollbarGeometry {
+    /// Distance the thumb travels from the left to the right, in points.
+    fn travel(&self) -> f32 {
+        (self.inner_right - self.inner_left - self.thumb.width()).max(0.0)
+    }
+}
+
+/// Computes the horizontal scrollbar geometry.
+///
+/// The bar is only shown when the document is wider than the text viewport;
+/// like the vertical scrollbar, it stays inside `area` and keeps a minimum
+/// thumb length so very long lines remain draggable.
+fn horizontal_scrollbar_geometry(
+    area: Rect,
+    content_width: f32,
+    viewport_width: f32,
+    max_offset: f32,
+    scroll_x: f32,
+) -> Option<HorizontalScrollbarGeometry> {
+    if max_offset <= 0.5 || content_width <= 0.0 || viewport_width <= 0.0 {
+        return None;
+    }
+    let usable_width = area.width() - SCROLLBAR_MARGIN * 2.0;
+    if usable_width <= 0.0 || area.height() <= 0.0 {
+        return None;
+    }
+    let inner_left = area.left() + SCROLLBAR_MARGIN;
+    let inner_right = area.right() - SCROLLBAR_MARGIN;
+    let ratio = (viewport_width / content_width).clamp(0.0, 1.0);
+    let thumb_width =
+        (usable_width * ratio).clamp(HSCROLLBAR_MIN_THUMB.min(usable_width), usable_width);
+    let travel = (usable_width - thumb_width).max(0.0);
+    let progress = if scroll_x.is_finite() {
+        (scroll_x / max_offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_left = inner_left + travel * progress;
+    let center_y = area.center().y;
+    let thumb = Rect::from_min_max(
+        pos2(thumb_left, center_y - HSCROLLBAR_THUMB_HEIGHT * 0.5),
+        pos2(
+            thumb_left + thumb_width,
+            center_y + HSCROLLBAR_THUMB_HEIGHT * 0.5,
+        ),
+    );
+    Some(HorizontalScrollbarGeometry {
+        track: area,
+        thumb,
+        inner_left,
+        inner_right,
+        max_offset,
+    })
+}
+
+/// Returns the horizontal and vertical auto-scroll step for a selection drag
+/// at `pos`. Positions inside the edge margin scroll gradually; positions
+/// beyond the viewport scroll at the maximum speed.
+fn drag_autoscroll_delta(pos: Pos2, viewport: Rect) -> (f32, f32) {
+    let margin = DRAG_SCROLL_MARGIN
+        .min(viewport.width() * 0.25)
+        .min(viewport.height() * 0.25)
+        .max(1.0);
+    let ramp = |distance: f32| (distance / margin).clamp(0.0, 1.0);
+    let right = ramp(pos.x - (viewport.right() - margin));
+    let left = ramp((viewport.left() + margin) - pos.x);
+    let bottom = ramp(pos.y - (viewport.bottom() - margin));
+    let top = ramp((viewport.top() + margin) - pos.y);
+    (
+        (right - left) * DRAG_SCROLL_MAX_X,
+        (bottom - top) * DRAG_SCROLL_MAX_Y,
+    )
 }
 
 /// Computes the vertical scrollbar geometry, or `None` when the viewport is
@@ -184,15 +285,6 @@ struct LineLayout {
     height: f32,
     /// Shaped text for the line.
     galley: Arc<Galley>,
-}
-
-/// Horizontal advance of one character in the editor font.
-fn char_advance(ctx: &egui::Context, font_id: &FontId, space_w: f32, ch: char) -> f32 {
-    if ch.is_ascii() {
-        space_w
-    } else {
-        ctx.fonts(|fonts| fonts.glyph_width(font_id, ch))
-    }
 }
 
 /// Builds the layout job for a display line, splitting it into token sections.
@@ -1060,8 +1152,26 @@ impl FerriteApp {
             )
         });
         let space_w = space_w.max(1.0);
-        let row_height = row_height.max(1.0);
+        // Line height must accommodate the CJK fallback face too. Otherwise
+        // rows containing Chinese would be taller than ASCII rows (or crowd
+        // neighbouring lines), making plain-text logs look ragged, unlike the
+        // uniform row grid in VS Code and Notepad++.
+        let cjk_row_height = ui.ctx().fonts(|fonts| {
+            fonts
+                .layout_no_wrap("中".to_owned(), font_id.clone(), palette.fg)
+                .size()
+                .y
+        });
+        let row_height = row_height.max(1.0).max(cjk_row_height);
         let number_digit_w = number_digit_w.max(1.0);
+        // In no-wrap mode the bottom strip is reserved for the horizontal
+        // scrollbar (like Notepad++) so the bar never covers the last line.
+        let content_bottom = if word_wrap {
+            rect.bottom()
+        } else {
+            (rect.bottom() - HSCROLLBAR_HEIGHT).max(rect.top() + row_height)
+        };
+        let scroll_viewport = Rect::from_min_max(rect.min, pos2(rect.max.x, content_bottom));
 
         let Some(tab) = self.tabs.get_mut(tab_index) else {
             return;
@@ -1079,19 +1189,24 @@ impl FerriteApp {
         if word_wrap {
             tab.scroll_frac = 0.0;
         }
-        let visible_rows = ((rect.height() / row_height).floor() as usize).max(1);
+        let visible_rows = (((content_bottom - rect.top()) / row_height).floor() as usize).max(1);
 
-        // Mouse wheel scrolling.
+        // Mouse wheel scrolling. A horizontal wheel scrolls sideways; in
+        // no-wrap mode Shift+wheel does too, matching VS Code and Notepad++.
         if hovered {
-            let delta = ui.input(|i| i.smooth_scroll_delta);
-            if delta.y != 0.0 {
+            let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+            let shift_wheel = !word_wrap && shift && delta.x == 0.0 && delta.y != 0.0;
+            if delta.y != 0.0 && !shift_wheel {
                 scroll_by_pixels(tab, -delta.y, row_height, line_count);
                 if word_wrap {
                     tab.scroll_frac = 0.0;
                 }
             }
-            if delta.x != 0.0 && !word_wrap {
-                tab.scroll_x = (tab.scroll_x - delta.x).max(0.0);
+            if !word_wrap {
+                let horizontal = if shift_wheel { delta.y } else { delta.x };
+                if horizontal != 0.0 {
+                    tab.scroll_x = (tab.scroll_x - horizontal).max(0.0);
+                }
             }
             if delta != egui::Vec2::ZERO {
                 ui.ctx().request_repaint();
@@ -1100,7 +1215,7 @@ impl FerriteApp {
 
         // Vertical scrollbar on the right edge: clicking or dragging the
         // thumb scrolls, clicking the track jumps the thumb under the cursor.
-        let scrollbar = editor_scrollbar(tab, rect, visible_rows, line_count, word_wrap);
+        let scrollbar = editor_scrollbar(tab, scroll_viewport, visible_rows, line_count, word_wrap);
         let pointer_over_scrollbar =
             scrollbar.is_some_and(|bar| pointer.is_some_and(|pos| bar.track.contains(pos)));
         let scrollbar_hovered = hovered && pointer_over_scrollbar;
@@ -1114,33 +1229,39 @@ impl FerriteApp {
                     // dragging from there so a track click doubles as a jump.
                     bar.thumb.height() * 0.5
                 };
-                self.scrollbar_drag = Some(grab);
+                self.scrollbar_drag = Some((view_id, grab));
             }
             if primary_down {
-                if let (Some(grab), Some(pos)) = (self.scrollbar_drag, pointer) {
-                    let travel = bar.travel();
-                    let progress = if travel > 0.0 {
-                        ((pos.y - grab - bar.inner_top) / travel).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let target_row = progress * bar.max_offset_rows;
-                    let current_row = scroll_top_row(tab, word_wrap, line_count);
-                    let delta = (target_row - current_row) * row_height;
-                    if delta != 0.0 {
-                        scroll_by_pixels(tab, delta, row_height, line_count);
-                        if word_wrap {
-                            tab.scroll_frac = 0.0;
+                if let (Some((drag_view, grab)), Some(pos)) = (self.scrollbar_drag, pointer) {
+                    if drag_view == view_id {
+                        let travel = bar.travel();
+                        let progress = if travel > 0.0 {
+                            ((pos.y - grab - bar.inner_top) / travel).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let target_row = progress * bar.max_offset_rows;
+                        let current_row = scroll_top_row(tab, word_wrap, line_count);
+                        let delta = (target_row - current_row) * row_height;
+                        if delta != 0.0 {
+                            scroll_by_pixels(tab, delta, row_height, line_count);
+                            if word_wrap {
+                                tab.scroll_frac = 0.0;
+                            }
+                            ui.ctx().request_repaint();
                         }
-                        ui.ctx().request_repaint();
                     }
                 }
             }
         }
         if !primary_down {
             self.scrollbar_drag = None;
+            self.hscrollbar_drag = None;
         }
-        if self.scrollbar_drag.is_some() {
+        let dragging_vscroll = self
+            .scrollbar_drag
+            .is_some_and(|(drag_view, _)| drag_view == view_id);
+        if dragging_vscroll {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         } else if scrollbar_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::Default);
@@ -1385,7 +1506,7 @@ impl FerriteApp {
         if first > last_line {
             first = first.min(last_line);
         }
-        let rows_to_draw = ((rect.height() / row_height).ceil() as usize).max(1);
+        let rows_to_draw = (((content_bottom - rect.top()) / row_height).ceil() as usize).max(1);
         let scroll_frac = if word_wrap { 0.0 } else { tab.scroll_frac };
         tab.scroll_line = first;
         tab.visible_rows = visible_rows;
@@ -1428,8 +1549,12 @@ impl FerriteApp {
         );
 
         // Lay out visible lines. With soft wrap a single logical line may
-        // occupy several rows, so stop once the viewport is filled.
-        let wrap_width = (rect.width() - gutter_width - TEXT_LEFT_PADDING * 2.0).max(space_w * 8.0);
+        // occupy several rows, so stop once the viewport is filled. A strip
+        // at the right edge is kept clear of the overlay scrollbar so the last
+        // characters of a line never sit underneath it.
+        let bar_reserve = SCROLLBAR_WIDTH;
+        let wrap_width = (rect.width() - gutter_width - TEXT_LEFT_PADDING * 2.0 - bar_reserve)
+            .max(space_w * 8.0);
         let wrap_arg = word_wrap.then_some(wrap_width);
         let mut layouts: Vec<LineLayout> = Vec::with_capacity(visible_lines.len().min(256));
         let mut y = rect.top() - scroll_frac * row_height;
@@ -1441,7 +1566,7 @@ impl FerriteApp {
             let job = build_line_job(&palette, display_line, &font_id, wrap_arg);
             let galley = ui.ctx().fonts(|fonts| fonts.layout_job(job));
             let height = galley.size().y.max(row_height);
-            if !layouts.is_empty() && y + height > rect.bottom() + row_height {
+            if !layouts.is_empty() && y + height > content_bottom + row_height {
                 break;
             }
             max_width = max_width.max(galley.size().x);
@@ -1459,17 +1584,22 @@ impl FerriteApp {
 
         // Update scroll bounds, then reveal the caret horizontally.
         tab.content_width = if word_wrap { wrap_width } else { max_width };
+        let text_viewport_width = (rect.width() - gutter_width).max(1.0);
+        let content_width = if word_wrap {
+            wrap_width
+        } else {
+            max_width + TEXT_LEFT_PADDING * 2.0 + bar_reserve
+        };
         let max_scroll_x = if word_wrap {
             0.0
         } else {
-            (max_width + TEXT_LEFT_PADDING * 2.0 - (rect.width() - gutter_width)).max(0.0)
+            (content_width - text_viewport_width).max(0.0)
         };
         tab.scroll_x = if word_wrap {
             0.0
         } else {
             tab.scroll_x.clamp(0.0, max_scroll_x)
         };
-        let measure = |ch: char| char_advance(ui.ctx(), &font_id, space_w, ch);
         if reveal && !word_wrap {
             let caret_line = tab.editor.caret_line_col().0;
             let caret = tab.editor.caret();
@@ -1482,22 +1612,18 @@ impl FerriteApp {
             let within = caret.saturating_sub(line_start);
             if let Some(line) = tab.highlight.line(caret_line) {
                 let disp = orig_to_display(line, within, tab_width);
-                let caret_x = if line.rich.is_some() {
-                    layouts
-                        .iter()
-                        .find(|layout| layout.line == caret_line)
-                        .map(|layout| {
-                            let char_idx = bytes_to_chars(layout.galley.text(), disp);
-                            layout.galley.pos_from_ccursor(CCursor::new(char_idx)).min.x
-                        })
-                        .unwrap_or_else(|| {
-                            crate::text::x_at_display_byte(&line.display, disp, space_w, &measure)
-                        })
-                } else {
-                    crate::text::x_at_display_byte(&line.display, disp, space_w, &measure)
-                };
-                let view_width =
-                    (rect.width() - gutter_width - TEXT_LEFT_PADDING * 2.0 - space_w).max(space_w);
+                // Measure against the shaped galley rather than summing glyph
+                // advances: fallback CJK fonts and kerning can differ from the
+                // laid-out width, which made horizontal reveal drift.
+                let caret_x = layouts
+                    .iter()
+                    .find(|layout| layout.line == caret_line)
+                    .map(|layout| {
+                        let char_idx = bytes_to_chars(layout.galley.text(), disp);
+                        layout.galley.pos_from_ccursor(CCursor::new(char_idx)).min.x
+                    })
+                    .unwrap_or(0.0);
+                let view_width = (wrap_width - space_w).max(space_w);
                 let mut scroll_x = tab.scroll_x;
                 if caret_x < scroll_x {
                     scroll_x = caret_x;
@@ -1507,8 +1633,83 @@ impl FerriteApp {
                 tab.scroll_x = scroll_x.clamp(0.0, max_scroll_x);
             }
         }
+
+        // Horizontal scrollbar along the bottom of the text area. It appears
+        // only when word wrap is off and the visible lines are wider than the
+        // viewport, and like VS Code / Notepad++ it can be dragged or clicked
+        // to pan long lines directly.
+        let hscroll_area = Rect::from_min_max(
+            pos2(gutter_right, content_bottom),
+            pos2(
+                (rect.right() - SCROLLBAR_WIDTH).max(gutter_right),
+                rect.bottom(),
+            ),
+        );
+        let hscrollbar_active =
+            !word_wrap && max_scroll_x > 0.5 && hscroll_area.width() > SCROLLBAR_MARGIN * 2.0;
+        let pointer_over_hscrollbar =
+            hscrollbar_active && pointer.is_some_and(|pos| hscroll_area.contains(pos));
+        if hscrollbar_active {
+            if let (Some(bar), Some(pos)) = (
+                horizontal_scrollbar_geometry(
+                    hscroll_area,
+                    content_width,
+                    text_viewport_width,
+                    max_scroll_x,
+                    tab.scroll_x,
+                ),
+                press_pos,
+            ) {
+                if bar.track.contains(pos) {
+                    let grab = if bar.thumb.contains(pos) {
+                        pos.x - bar.thumb.left()
+                    } else {
+                        bar.thumb.width() * 0.5
+                    };
+                    self.hscrollbar_drag = Some((view_id, grab));
+                }
+            }
+            if primary_down {
+                if let Some((drag_view, grab)) = self.hscrollbar_drag {
+                    if drag_view == view_id {
+                        if let (Some(pos), Some(bar)) = (
+                            pointer,
+                            horizontal_scrollbar_geometry(
+                                hscroll_area,
+                                content_width,
+                                text_viewport_width,
+                                max_scroll_x,
+                                tab.scroll_x,
+                            ),
+                        ) {
+                            let travel = bar.travel();
+                            let progress = if travel > 0.0 {
+                                ((pos.x - grab - bar.inner_left) / travel).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            tab.scroll_x = progress * bar.max_offset;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .hscrollbar_drag
+            .is_some_and(|(drag_view, _)| drag_view == view_id)
+            && primary_down
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if pointer_over_hscrollbar {
+            ui.ctx().set_cursor_icon(CursorIcon::Default);
+        }
+
         let scroll_x = tab.scroll_x;
         let text_x = text_left_base - scroll_x;
+        // Presses on the horizontal scrollbar pan the view instead of placing
+        // the caret or starting a text selection underneath it.
+        let press_pos = press_pos.filter(|_| !pointer_over_hscrollbar);
         if hovered {
             if let Some(pos) = pointer {
                 if pos.x >= fold_left && pos.x < gutter_right {
@@ -1525,7 +1726,11 @@ impl FerriteApp {
         // existing selection when right-clicking inside it so Copy/Cut act on
         // it, otherwise move the caret to the clicked position before the
         // context menu opens. Clicking the gutter moves the caret to that line.
-        if hovered && !pointer_over_scrollbar && ui.input(|i| i.pointer.secondary_pressed()) {
+        if hovered
+            && !pointer_over_scrollbar
+            && !pointer_over_hscrollbar
+            && ui.input(|i| i.pointer.secondary_pressed())
+        {
             if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                 ui.ctx().memory_mut(|m| m.request_focus(view_id));
                 crate::panels::open_editor_context_menu(ui.ctx(), pos);
@@ -1579,7 +1784,7 @@ impl FerriteApp {
         // Pointer selection: double-click word, click to place caret, drag to
         // extend, Alt+drag (or a drag in column mode) for rectangular blocks,
         // click the ribbon to toggle a bookmark, gutter to select lines.
-        if response.double_clicked() && !pointer_over_scrollbar {
+        if response.double_clicked() && !pointer_over_scrollbar && !pointer_over_hscrollbar {
             tab.column = None;
             self.drag_column = None;
             if let Some(pos) = pointer {
@@ -1718,6 +1923,37 @@ impl FerriteApp {
             self.drag_column = None;
         }
 
+        // VS Code / Notepad++ style edge auto-scroll while dragging a
+        // selection: holding the pointer near or beyond any edge of the text
+        // keeps scrolling the viewport, so a selection can extend far past the
+        // visible area both horizontally (no-wrap long lines) and vertically.
+        // The selection head is refreshed on the next frame against the newly
+        // scrolled layouts.
+        let dragging_selection = self.drag_anchor.is_some() || self.drag_column.is_some();
+        if dragging_selection && primary_down {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())) {
+                let (dx, dy) = drag_autoscroll_delta(pos, scroll_viewport);
+                let before_line = tab.scroll_line;
+                let before_frac = tab.scroll_frac;
+                let before_x = tab.scroll_x;
+                if dx != 0.0 && !word_wrap {
+                    tab.scroll_x = (tab.scroll_x + dx).clamp(0.0, max_scroll_x);
+                }
+                if dy != 0.0 {
+                    scroll_by_pixels(tab, dy, row_height, line_count);
+                    if word_wrap {
+                        tab.scroll_frac = 0.0;
+                    }
+                }
+                if tab.scroll_x != before_x
+                    || tab.scroll_line != before_line
+                    || (tab.scroll_frac - before_frac).abs() > f32::EPSILON
+                {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
         tab.sync_smart_highlight();
         let document = tab.editor.document();
         let all_selections = tab.editor.selections();
@@ -1748,10 +1984,15 @@ impl FerriteApp {
                 .request_repaint_after(Duration::from_secs_f32(wait.clamp(0.05, 0.5) as f32));
         }
 
-        let text_rect = Rect::from_min_max(pos2(gutter_right, rect.top()), rect.max);
+        let text_rect = Rect::from_min_max(
+            pos2(gutter_right, rect.top()),
+            pos2(rect.max.x, content_bottom),
+        );
         let painter_text = painter.with_clip_rect(text_rect);
-        let painter_gutter =
-            painter.with_clip_rect(Rect::from_min_max(rect.min, pos2(gutter_right, rect.max.y)));
+        let painter_gutter = painter.with_clip_rect(Rect::from_min_max(
+            rect.min,
+            pos2(gutter_right, content_bottom),
+        ));
         let smart_accent = palette.accent;
         let smart_highlight_bg = Color32::from_rgba_unmultiplied(
             smart_accent.r(),
@@ -2229,8 +2470,12 @@ impl FerriteApp {
         );
 
         // Vertical scrollbar, painted last so the thumb floats above the text.
-        if let Some(bar) = editor_scrollbar(tab, rect, visible_rows, line_count, word_wrap) {
-            let dragging = self.scrollbar_drag.is_some();
+        if let Some(bar) =
+            editor_scrollbar(tab, scroll_viewport, visible_rows, line_count, word_wrap)
+        {
+            let dragging = self
+                .scrollbar_drag
+                .is_some_and(|(drag_view, _)| drag_view == view_id);
             if dragging || scrollbar_hovered {
                 painter.rect_filled(bar.track, 4.0, palette.hover_bg);
             }
@@ -2242,6 +2487,32 @@ impl FerriteApp {
                 palette.line_number.gamma_multiply(0.6)
             };
             painter.rect_filled(bar.thumb, SCROLLBAR_THUMB_WIDTH * 0.5, thumb_color);
+        }
+
+        // Horizontal scrollbar for no-wrap long lines, shown only while the
+        // visible content overflows sideways.
+        if let Some(bar) = horizontal_scrollbar_geometry(
+            hscroll_area,
+            content_width,
+            text_viewport_width,
+            max_scroll_x,
+            tab.scroll_x,
+        ) {
+            let dragging = self
+                .hscrollbar_drag
+                .is_some_and(|(drag_view, _)| drag_view == view_id);
+            let hovered_bar = hovered && pointer_over_hscrollbar;
+            if dragging || hovered_bar {
+                painter.rect_filled(bar.track, 4.0, palette.hover_bg);
+            }
+            let thumb_color = if dragging {
+                palette.accent
+            } else if hovered_bar {
+                palette.line_number
+            } else {
+                palette.line_number.gamma_multiply(0.6)
+            };
+            painter.rect_filled(bar.thumb, HSCROLLBAR_THUMB_HEIGHT * 0.5, thumb_color);
         }
 
         if let Some(message) = status {
@@ -2314,6 +2585,43 @@ mod tests {
         assert!(bar.thumb.height() <= 100.0 - SCROLLBAR_MARGIN * 2.0);
         // Travel stays positive so the thumb can still reach both ends.
         assert!(bar.travel() > 0.0);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_geometry_tracks_scroll_offset() {
+        let area = Rect::from_min_max(pos2(100.0, 388.0), pos2(788.0, 400.0));
+        let left = horizontal_scrollbar_geometry(area, 2000.0, 700.0, 1300.0, 0.0)
+            .expect("horizontal scrollbar");
+        let mid = horizontal_scrollbar_geometry(area, 2000.0, 700.0, 1300.0, 650.0)
+            .expect("horizontal scrollbar");
+        let right = horizontal_scrollbar_geometry(area, 2000.0, 700.0, 1300.0, 1300.0)
+            .expect("horizontal scrollbar");
+        assert_eq!(left.track, area);
+        assert!(left.thumb.left() >= area.left() + SCROLLBAR_MARGIN - 1e-3);
+        assert!(right.thumb.right() <= area.right() - SCROLLBAR_MARGIN + 1e-3);
+        assert!(left.thumb.left() < mid.thumb.left());
+        assert!(mid.thumb.left() < right.thumb.left());
+        assert!((left.travel() - (right.thumb.left() - left.thumb.left())).abs() < 1e-2);
+        // Content that fits in the viewport has no horizontal scrollbar.
+        assert!(horizontal_scrollbar_geometry(area, 500.0, 700.0, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn drag_autoscroll_pushes_toward_edges() {
+        let viewport = Rect::from_min_size(pos2(100.0, 100.0), vec2(800.0, 400.0));
+        let center = drag_autoscroll_delta(viewport.center(), viewport);
+        assert_eq!(center, (0.0, 0.0));
+        let right = drag_autoscroll_delta(pos2(895.0, 300.0), viewport);
+        assert!(right.0 > 0.0 && right.1 == 0.0);
+        let left = drag_autoscroll_delta(pos2(105.0, 300.0), viewport);
+        assert!(left.0 < 0.0 && left.1 == 0.0);
+        let bottom = drag_autoscroll_delta(pos2(400.0, 495.0), viewport);
+        assert!(bottom.1 > 0.0 && bottom.0 == 0.0);
+        let top = drag_autoscroll_delta(pos2(400.0, 105.0), viewport);
+        assert!(top.1 < 0.0 && top.0 == 0.0);
+        // Holding beyond the viewport scrolls at the capped maximum speed.
+        let far = drag_autoscroll_delta(pos2(5000.0, 5000.0), viewport);
+        assert_eq!(far, (DRAG_SCROLL_MAX_X, DRAG_SCROLL_MAX_Y));
     }
 
     #[test]

@@ -617,8 +617,12 @@ pub struct FerriteApp {
     /// Fixed corner of an in-progress column-selection drag.
     pub(crate) drag_column: Option<crate::column::ColumnPoint>,
     /// Distance from the pointer to the top of the vertical scrollbar thumb
-    /// while the thumb is being dragged.
-    pub(crate) scrollbar_drag: Option<f32>,
+    /// while the thumb is being dragged, tagged with the pane that owns it so
+    /// split view panes never scroll each other.
+    pub(crate) scrollbar_drag: Option<(egui::Id, f32)>,
+    /// Distance from the pointer to the left edge of the horizontal scrollbar
+    /// thumb while it is being dragged, tagged with its owning pane.
+    pub(crate) hscrollbar_drag: Option<(egui::Id, f32)>,
     /// Whether dragging in the text area creates rectangular selections.
     pub(crate) column_mode: bool,
     pub(crate) pending_close: Option<PendingClose>,
@@ -781,6 +785,7 @@ impl FerriteApp {
             drag_anchor: None,
             drag_column: None,
             scrollbar_drag: None,
+            hscrollbar_drag: None,
             column_mode: false,
             pending_close: None,
             confirm_tab: None,
